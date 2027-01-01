@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
+import { newSessionKey } from '../src/auth/config.js'
 import type { Database } from '../src/db/database.js'
 import { Store } from '../src/db/store.js'
 import { AppError } from '../src/domain/errors.js'
@@ -305,6 +306,13 @@ test('when saving the answer fails, a repeat is refused instead of acting twice'
   broken = false
   await assert.rejects(send(), code('in_progress'))
   assert.equal((await store.board(agency)).handovers.length, 1)
+})
+
+test('servers that start together share one session key', async () => {
+  const keys = await Promise.all([1, 2, 3].map(() => store.serverKey('session', newSessionKey)))
+  assert.equal(new Set(keys).size, 1)
+  assert.ok(keys[0]!.length >= 32)
+  assert.notEqual(keys[0], await store.signingKey())
 })
 
 test('two codes for the same pair at the same moment connect them once', async () => {

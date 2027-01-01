@@ -1,6 +1,6 @@
 // Hosts such as Vercel look for the word express in this file to know what it is.
 import 'express'
-import { readAuthConfig } from './auth/config.js'
+import { newSessionKey, readAuthConfig } from './auth/config.js'
 import { organisationAdminCheck } from './auth/organisation.js'
 import { tolerantFetch } from './auth/token-endpoint.js'
 import { embeddedDatabase, serverDatabase } from './db/database.js'
@@ -16,8 +16,10 @@ if (!url && process.env.NODE_ENV === 'production') {
   throw new Error('DATABASE_URL is not set. In production the records have to live in Postgres, not inside the app.')
 }
 const db = url ? await serverDatabase(url) : await embeddedDatabase(process.env.DATA_DIR ?? './data')
+const store = new Store(db)
+if (auth.ready && !auth.config.sessionSecrets.length) auth.config.sessionSecrets.push(await store.serverKey('session', newSessionKey))
 const port = Number(process.env.PORT ?? 3000)
-const server = createApp({ store: new Store(db), auth, isOrganisationAdmin: organisationAdminCheck(process.env) }).listen(port, () => {
+const server = createApp({ store, auth, isOrganisationAdmin: organisationAdminCheck(process.env) }).listen(port, () => {
   console.log(`Access Relay is running on ${auth.ready ? auth.config.appBaseUrl : `http://localhost:${port}`} (port ${port}, ${url ? 'Postgres' : 'built-in database'})`)
 })
 

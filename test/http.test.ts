@@ -270,7 +270,7 @@ test('pages carry strict headers, sessions are sealed, and nothing secret is log
 
 test('settings that are missing or unsafe are all named, without showing a secret', () => {
   const none = readAuthConfig({})
-  assert.ok(!none.ready && none.problems.length === 5)
+  assert.ok(!none.ready && none.problems.length === 4)
   const bad = readAuthConfig({ SSOJET_DOMAIN: 'x/y', SSOJET_CLIENT_ID: 'id', SSOJET_CLIENT_SECRET: 'hush-hush', APP_BASE_URL: 'http://example.com/app', SSOJET_SESSION_ENCRYPTION_KEY: 'short' })
   assert.ok(!bad.ready && bad.problems.length === 4)
   assert.ok(!JSON.stringify(bad).includes('hush-hush'))
