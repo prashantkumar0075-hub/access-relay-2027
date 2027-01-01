@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { CallbackError, getAccessToken, requiresAuth, ssojet } from '@ssojet/express'
@@ -9,7 +11,8 @@ import { AppError } from '../domain/errors.js'
 import { publicKeyOf } from '../domain/ledger.js'
 import { api } from './routes.js'
 
-const PUBLIC = fileURLToPath(new URL('../../../public', import.meta.url))
+// Built code runs from dist/src, and a host such as Vercel runs it from src.
+const PUBLIC = ['../../../public', '../../public'].map((p) => fileURLToPath(new URL(p, import.meta.url))).find((p) => existsSync(join(p, 'index.html')))!
 
 export interface AppOptions {
   store: Store

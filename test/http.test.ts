@@ -284,11 +284,11 @@ test('pages served by the host carry the same headers as pages served by the app
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) assert.equal(sent[name], value, name)
 })
 
-test('the host serves every page address itself', async () => {
-  // A hosted function has no copy of the page files, so a page address the host does not know ends in an error.
-  const { rewrites } = JSON.parse(readFileSync('vercel.json', 'utf8')) as { rewrites: { source: string; destination: string }[] }
-  assert.deepEqual(rewrites.map((r) => r.source), ['/', '/w/:path*', '/join/:token'])
-  assert.ok(rewrites.every((r) => r.destination === '/index.html'))
+test('a hosted copy can open every page address', () => {
+  // The host answers workspaces and invites itself. The front page comes from the server, which has to be given the file.
+  const { rewrites, functions } = JSON.parse(readFileSync('vercel.json', 'utf8')) as { rewrites: { source: string; destination: string }[]; functions: Record<string, { includeFiles: string }> }
+  assert.deepEqual(rewrites, ['/w/:path*', '/join/:token'].map((source) => ({ source, destination: '/index.html' })))
+  assert.equal(functions['src/server.ts']!.includeFiles, 'public/index.html')
 })
 
 test('a server without settings says so instead of failing', async () => {
