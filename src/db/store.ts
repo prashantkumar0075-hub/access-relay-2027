@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { AppError, badInput, conflict, forbidden, notFound } from '../domain/errors.js'
-import { allowedActions, holder, isLapsed, isOverdue, LIVE, needsStepUp, nextStatus, sideOf } from '../domain/handover.js'
+import { allowedActions, holder, isLapsed, isOverdue, LIVE, needsStepUp, nextStatus, sideOf, soundsPowerful } from '../domain/handover.js'
 import { issueEvidence, newSigningKey, seal, type EvidencePack } from '../domain/ledger.js'
 import type { Action, Actor, Handover, LedgerEvent, Risk, Role, Side, Status } from '../domain/types.js'
 import type { Database, Query, Row } from './database.js'
+import { addSample, SAMPLE_TURN, SAMPLE_VOICE } from './sample.js'
 
 const INVITE_DAYS = 7
 const CODE_DAYS = 7
@@ -38,15 +39,9 @@ export interface HandoverView extends Omit<Handover, 'agencyId' | 'clientId' | '
   handedBack: boolean
 }
 
-const SAMPLE_VOICE: Record<Side, string> = { agency: 'Farah Siddiqui', client: 'Arjun Menon' }
-const SAMPLE_TURNS: Record<Side, Partial<Record<Status, [Exclude<Action, 'request'>, string]>>> = {
-  client: {
-    requested: ['approve', 'Approved for this project'],
-    approved: ['grant', 'CHG-2301, access switched on'],
-    returned: ['remove', 'CHG-2302, user deactivated'],
-  },
-  agency: { active: ['return', 'Work finished'], recalled: ['return', 'Logged out everywhere and handed back'] },
-}
+const OVER: readonly Status[] = ['closed', 'declined', 'withdrawn']
+const FINISHED_SHOWN = 100
+const rank = (column: string) => `array_position(ARRAY['auditor','operator','owner'], ${column})`
 
 const HANDOVER_COLUMNS = `h.*, a.name AS agency_name, c.name AS client_name,
   CASE WHEN h.agency_id = current_workspace() THEN c.sample ELSE a.sample END AS partner_sample,
@@ -67,7 +62,7 @@ function toHandover(r: Row): Loaded {
 
 function toEvent(r: Row): LedgerEvent {
   return {
-    seq: Number(r.seq), at: String(r.at), side: r.side as Side, company: String(r.company), actor: String(r.actor),
+    seq: Number(r.seq), at: String(r.at), side: r.side as Side, company: String(r.company), actor: String(r.actor), actorEmail: String(r.actor_email),
     action: r.action as Action, note: String(r.note), prev: String(r.prev), digest: String(r.digest),
   }
 }
@@ -95,7 +90,8 @@ export class Store {
       if (who.tenantId) {
         const rows = await q<{ name: string }>(
           `INSERT INTO membership (workspace_id, user_id, role)
-             SELECT id, $2, 'auditor' FROM workspace WHERE ssojet_tenant_id = $1
+             SELECT id, $2, 'auditor' FROM workspace w WHERE ssojet_tenant_id = $1
+               AND NOT EXISTS (SELECT 1 FROM removed_member x WHERE x.workspace_id = w.id AND x.user_id = $2)
            ON CONFLICT DO NOTHING RETURNING (SELECT name FROM workspace w WHERE w.id = membership.workspace_id) AS name`,
           [who.tenantId, user.id],
         )
@@ -117,28 +113,44 @@ export class Store {
   actor(userId: string, workspaceId: string, signedInAt: number): Promise<Actor> {
     return this.db.transaction('system', async (q) => {
       const [r] = await q<Row>(
-        `SELECT u.name AS user_name, w.name AS workspace_name, m.role FROM membership m
+        `SELECT u.name AS user_name, u.email, w.name AS workspace_name, m.role FROM membership m
            JOIN workspace w ON w.id = m.workspace_id JOIN app_user u ON u.id = m.user_id
          WHERE m.user_id = $1 AND m.workspace_id = $2`,
         [userId, workspaceId],
       )
       // The same answer whether the workspace is missing or simply not theirs.
       if (!r) throw new AppError(404, 'not_found', 'You do not have a workspace with that address.')
-      return { userId, name: String(r.user_name), workspaceId, workspaceName: String(r.workspace_name), role: r.role as Role, signedInAt }
+      return { userId, name: String(r.user_name), email: String(r.email), workspaceId, workspaceName: String(r.workspace_name), role: r.role as Role, signedInAt }
     })
   }
 
-  createWorkspace(userId: string, name: string, tenantId: string | null, sampleSide: Side | null): Promise<{ id: string }> {
+  createWorkspace(userId: string, name: string, sampleSide: Side | null): Promise<{ id: string }> {
     return this.db.transaction('system', async (q) => {
       const [count] = await q<{ n: number }>(`SELECT count(*)::int AS n FROM membership WHERE user_id = $1 AND role = 'owner'`, [userId])
       if ((count?.n ?? 0) >= 10) throw conflict('too_many', 'You already own 10 workspaces.')
-      const [taken] = tenantId ? await q(`SELECT 1 FROM workspace WHERE ssojet_tenant_id = $1`, [tenantId]) : []
-      const { id } = first(
-        await q<{ id: string }>(`INSERT INTO workspace (name, ssojet_tenant_id) VALUES ($1,$2) RETURNING id`, [name, taken ? null : tenantId]),
-      )
+      const { id } = first(await q<{ id: string }>(`INSERT INTO workspace (name) VALUES ($1) RETURNING id`, [name]))
       await q(`INSERT INTO membership (workspace_id, user_id, role) VALUES ($1,$2,'owner')`, [id, userId])
-      if (sampleSide) await this.addSample(q, id, name, sampleSide)
+      if (sampleSide) {
+        await addSample(q, { id, name, side: sampleSide }, this.now(), (handover, side, actor, action, note, at) => this.addEvent(q, handover, { side, actor, action, note, at }))
+      }
       return { id }
+    })
+  }
+
+  /** The SSOJet organisation whose people join this workspace by themselves, if any. */
+  async linkedOrganisation(actor: Actor): Promise<string | null> {
+    return this.scoped(actor, async (q) => (first(await q<Row>(`SELECT ssojet_tenant_id FROM workspace WHERE id = $1`, [actor.workspaceId])).ssojet_tenant_id as string | null) ?? null)
+  }
+
+  /** The caller must first have checked with SSOJet that this person runs the organisation. */
+  linkOrganisation(actor: Actor, tenantId: string | null): Promise<void> {
+    must(actor, 'owner')
+    return this.db.transaction('system', async (q) => {
+      if (tenantId) {
+        const [taken] = await q(`SELECT 1 FROM workspace WHERE ssojet_tenant_id = $1 AND id <> $2`, [tenantId, actor.workspaceId])
+        if (taken) throw conflict('organisation_taken', 'Another workspace is already linked to this organisation. Unlink it there first.')
+      }
+      await q(`UPDATE workspace SET ssojet_tenant_id = $2 WHERE id = $1`, [actor.workspaceId, tenantId])
     })
   }
 
@@ -197,7 +209,9 @@ export class Store {
       if (!who.emailVerified || i.email !== who.email) {
         throw forbidden('other_email', 'This invite is for a different email address. Sign in with the address it was sent to.')
       }
-      await q(`INSERT INTO membership (workspace_id, user_id, role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [i.workspace_id, userId, i.role])
+      await q(`INSERT INTO membership (workspace_id, user_id, role) VALUES ($1,$2,$3)
+         ON CONFLICT (workspace_id, user_id) DO UPDATE SET role = excluded.role WHERE ${rank('excluded.role')} > ${rank('membership.role')}`, [i.workspace_id, userId, i.role])
+      await q(`DELETE FROM removed_member WHERE workspace_id = $1 AND user_id = $2`, [i.workspace_id, userId])
       await q(`UPDATE invite SET accepted_at = $2 WHERE id = $1`, [i.id, new Date(this.now()).toISOString()])
       return { id: String(i.workspace_id) }
     })
@@ -214,6 +228,7 @@ export class Store {
         ? await q(`UPDATE membership SET role = $3 WHERE workspace_id = $1 AND user_id = $2 RETURNING user_id`, [actor.workspaceId, userId, role])
         : await q(`DELETE FROM membership WHERE workspace_id = $1 AND user_id = $2 RETURNING user_id`, [actor.workspaceId, userId])
       if (!changed.length) throw notFound('That person')
+      if (!role) await q(`INSERT INTO removed_member (workspace_id, user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [actor.workspaceId, userId])
     })
   }
 
@@ -224,18 +239,19 @@ export class Store {
       const rows = await q<Row>(
         `SELECT k.id, k.agency_id, k.client_id, k.ended_at, k.code_expires_at, a.name AS agency_name, c.name AS client_name,
                 coalesce(a.sample, false) OR coalesce(c.sample, false) AS sample,
-                (SELECT count(*)::int FROM handover h WHERE h.connection_id = k.id AND h.status = ANY($2)) AS live
+                (SELECT count(*)::int FROM handover h WHERE h.connection_id = k.id AND h.status = ANY($2)) AS live,
+                (SELECT count(*)::int FROM handover h WHERE h.connection_id = k.id AND h.status = 'active') AS active
            FROM connection k JOIN workspace a ON a.id = k.agency_id LEFT JOIN workspace c ON c.id = k.client_id
           WHERE $1 IN (k.agency_id, k.client_id) ORDER BY k.created_at`,
         [actor.workspaceId, LIVE],
       )
       return rows
-        .filter((r) => r.client_id || Date.parse(iso(r.code_expires_at)) > this.now())
+        .filter((r) => r.client_id || (!r.ended_at && Date.parse(iso(r.code_expires_at)) > this.now()))
         .map((r) => {
           const side: Side = r.agency_id === actor.workspaceId ? 'agency' : 'client'
           return {
             id: String(r.id), side, partner: (side === 'agency' ? r.client_name : r.agency_name) as string | null,
-            pending: !r.client_id, ended: Boolean(r.ended_at), live: Number(r.live), sample: Boolean(r.sample),
+            pending: !r.client_id, ended: Boolean(r.ended_at), live: Number(r.live), active: Number(r.active), sample: Boolean(r.sample),
             codeExpiresAt: r.client_id ? null : iso(r.code_expires_at),
           }
         })
@@ -261,27 +277,31 @@ export class Store {
     return this.db.transaction('system', async (q) => {
       const [k] = await q<Row>(
         `SELECT k.id, k.agency_id, a.name FROM connection k JOIN workspace a ON a.id = k.agency_id
-          WHERE k.code_hash = $1 AND k.client_id IS NULL AND k.code_expires_at > $2 FOR UPDATE OF k`,
+          WHERE k.code_hash = $1 AND k.client_id IS NULL AND k.ended_at IS NULL AND k.code_expires_at > $2 FOR UPDATE OF k`,
         [hash(code.toUpperCase().replace(/[^A-Z0-9]/g, '')), new Date(this.now()).toISOString()],
       )
-      if (!k) throw new AppError(410, 'code_over', 'That code was already used or has expired. Ask the agency for a new one.')
+      if (!k) throw new AppError(410, 'code_over', 'That code was already used, cancelled or has expired. Ask the agency for a new one.')
       if (k.agency_id === actor.workspaceId) throw badInput('This is your own code. Your client enters it in their workspace.')
       const [pair] = await q(`SELECT 1 FROM connection WHERE agency_id = $1 AND client_id = $2 AND ended_at IS NULL`, [k.agency_id, actor.workspaceId])
       if (pair) throw conflict('already_connected', 'You are already connected to this agency.')
       await q(`UPDATE connection SET client_id = $2, code_hash = NULL, code_expires_at = NULL WHERE id = $1`, [k.id, actor.workspaceId])
       return { partner: String(k.name) }
+    }).catch((e: unknown) => {
+      // Two codes for the same pair, redeemed at the same moment: the unique index lets one through.
+      if ((e as { code?: string }).code === '23505') throw conflict('already_connected', 'You are already connected to this agency.')
+      throw e
     })
   }
 
-  /** Ends the work with a partner and recalls every live access under it, in one step. */
-  endConnection(actor: Actor, id: string, reason: string): Promise<{ recalled: number; stopped: number }> {
+  /** Ends the work with a partner and recalls every live access under it, in one step. Also cancels an unused code. */
+  endConnection(actor: Actor, id: string): Promise<{ recalled: number; stopped: number }> {
     must(actor, 'owner')
     return this.scoped(actor, async (q) => {
       const [k] = await q<Row>(`UPDATE connection SET ended_at = $3 WHERE id = $1 AND $2 IN (agency_id, client_id) AND ended_at IS NULL RETURNING id`, [
         id, actor.workspaceId, new Date(this.now()).toISOString(),
       ])
       if (!k) throw notFound('That company')
-      return this.recallAll(q, actor, 'h.connection_id = $1', [id], `Work together ended: ${reason}`)
+      return this.recallAll(q, actor, 'h.connection_id = $1', [id], `${actor.workspaceName} ended the work together`)
     })
   }
 
@@ -293,11 +313,12 @@ export class Store {
         await q<Row>(
           `SELECT p.id, p.name, p.title, p.left_at,
                   (SELECT count(*)::int FROM handover h WHERE h.person_id = p.id AND h.status = ANY($2)) AS live,
+                  (SELECT count(*)::int FROM handover h WHERE h.person_id = p.id AND h.status = 'active') AS active,
                   (SELECT count(DISTINCT h.client_id)::int FROM handover h WHERE h.person_id = p.id AND h.status = ANY($2)) AS clients
              FROM person p WHERE p.workspace_id = $1 ORDER BY p.left_at IS NOT NULL, p.name`,
           [actor.workspaceId, LIVE],
         )
-      ).map((p) => ({ id: p.id, name: p.name, title: p.title, left: Boolean(p.left_at), live: p.live, clients: p.clients })),
+      ).map((p) => ({ id: p.id, name: p.name, title: p.title, left: Boolean(p.left_at), live: p.live, active: p.active, clients: p.clients })),
     )
   }
 
@@ -344,13 +365,32 @@ export class Store {
   // ---- Handovers --------------------------------------------------------------
 
   /** `asks` is false for a company that is only ever a client, which never asks for access. */
-  board(actor: Actor): Promise<{ asks: boolean; handovers: HandoverView[] }> {
-    return this.scoped(actor, async (q) => ({
-      asks: !(await q(`SELECT 1 FROM connection WHERE client_id = $1 LIMIT 1`, [actor.workspaceId])).length || (await q(`SELECT 1 FROM connection WHERE agency_id = $1 LIMIT 1`, [actor.workspaceId])).length > 0,
-      handovers: (
-        await q<Row>(`SELECT ${HANDOVER_COLUMNS} FROM ${HANDOVER_FROM} WHERE $1 IN (h.agency_id, h.client_id) ORDER BY h.due_on LIMIT 500`, [actor.workspaceId])
-      ).map((r) => this.view(toHandover(r), actor)),
-    }))
+  board(actor: Actor): Promise<{ asks: boolean; handovers: HandoverView[]; older: number }> {
+    return this.scoped(actor, async (q) => {
+      const [links] = await q<{ agency: number; client: number }>(
+        `SELECT count(*) FILTER (WHERE agency_id = $1)::int AS agency, count(*) FILTER (WHERE client_id = $1)::int AS client FROM connection`,
+        [actor.workspaceId],
+      )
+      // Everything still open is always shown. Only finished handovers are cut off.
+      const open = await this.list(q, actor, `h.status <> ALL($2) ORDER BY h.due_on`, OVER)
+      const finished = await this.list(q, actor, `h.status = ANY($2) ORDER BY h.created_at DESC LIMIT ${FINISHED_SHOWN + 1}`, OVER)
+      const [all] = finished.length > FINISHED_SHOWN ? await q<{ n: number }>(`SELECT count(*)::int AS n FROM handover WHERE status = ANY($1)`, [OVER]) : []
+      return {
+        asks: !links?.client || links.agency > 0,
+        handovers: [...open, ...finished.slice(0, FINISHED_SHOWN)],
+        older: all ? all.n - FINISHED_SHOWN : 0,
+      }
+    })
+  }
+
+  /** Every handover of this company, for the download. */
+  register(actor: Actor): Promise<HandoverView[]> {
+    return this.scoped(actor, (q) => this.list(q, actor, `true ORDER BY h.created_at`))
+  }
+
+  private async list(q: Query, actor: Actor, condition: string, ...params: unknown[]): Promise<HandoverView[]> {
+    const rows = await q<Row>(`SELECT ${HANDOVER_COLUMNS} FROM ${HANDOVER_FROM} WHERE $1 IN (h.agency_id, h.client_id) AND ${condition}`, [actor.workspaceId, ...params])
+    return rows.map((r) => this.view(toHandover(r), actor))
   }
 
   handover(actor: Actor, id: string): Promise<{ handover: HandoverView; events: LedgerEvent[] }> {
@@ -361,8 +401,8 @@ export class Store {
   }
 
   evidence(actor: Actor, id: string): Promise<EvidencePack> {
-    return this.scoped(actor, (q) => this.load(q, actor, id)).then(async ({ handover: { partnerSample: _s, handedBack: _b, ...handover }, events }) =>
-      issueEvidence(handover, events, await this.signingKey(), this.now()),
+    return this.scoped(actor, (q) => this.load(q, actor, id)).then(async ({ handover: { partnerSample: sample, handedBack: _b, ...handover }, events }) =>
+      issueEvidence({ handover, events, sample, privatePem: await this.signingKey(), now: this.now() }),
     )
   }
 
@@ -392,20 +432,25 @@ export class Store {
         await q<{ id: string }>(
           `INSERT INTO handover (connection_id, agency_id, client_id, person_id, person_name, system, access_level, reason, risk, due_on, status, created_at)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'requested',$11) RETURNING id`,
-          [input.connectionId, k.agency_id, k.client_id, input.personId, p.name, input.system, input.accessLevel, input.reason, input.risk, input.dueOn, new Date(this.now()).toISOString()],
+          [input.connectionId, k.agency_id, k.client_id, input.personId, p.name, input.system, input.accessLevel, input.reason, soundsPowerful(input.accessLevel) ? 'high' : input.risk, input.dueOn, new Date(this.now()).toISOString()],
         ),
       )
-      await this.addEvent(q, id, null, { side: 'agency', actor, action: 'request', note: input.reason })
+      await this.addEvent(q, id, { side: 'agency', actor, action: 'request', note: input.reason })
       return { id }
     })
   }
 
-  act(actor: Actor, id: string, action: Exclude<Action, 'request'>, revision: number, note: string): Promise<{ handover: HandoverView; events: LedgerEvent[] }> {
+  act(actor: Actor, id: string, action: Exclude<Action, 'request'>, revision: number, note: string, dueOn?: string): Promise<{ handover: HandoverView; events: LedgerEvent[] }> {
     must(actor, 'operator')
     return this.scoped(actor, async (q) => {
       const { handover, side } = await this.load(q, actor, id, true)
       const [other] = await q(`SELECT 1 FROM handover_event WHERE handover_id = $1 AND actor_user_id = $2 AND side <> $3 LIMIT 1`, [id, actor.userId, side])
       const status = nextStatus({ handover, action, side, revision, actedForOtherSide: Boolean(other), signedInAt: actor.signedInAt, now: this.now() })
+      if (action === 'extend') {
+        if (!dueOn || dueOn <= handover.dueOn) throw badInput('The new end date has to be later than the one now.')
+        await q(`UPDATE handover SET due_on = $2 WHERE id = $1`, [id, dueOn])
+        note = `${note} (until ${dueOn.slice(0, 10)})`
+      }
       await this.record(q, actor, handover, side, action, status, note)
       const after = await this.load(q, actor, id)
       return { handover: this.view(after.handover, actor), events: after.events }
@@ -424,14 +469,14 @@ export class Store {
       const partnerId = other === 'agency' ? handover.agencyId : handover.clientId
       const [partner] = await q<Row>(`SELECT name FROM workspace WHERE id = $1 AND sample`, [partnerId])
       if (!partner) throw forbidden('not_sample', 'Only a sample company can have its turn played for it.')
-      const turn = SAMPLE_TURNS[other][handover.status]
+      const turn = SAMPLE_TURN[other][handover.status]
       if (!turn) throw conflict('not_their_turn', `${partner.name} has nothing to do on this handover right now.`)
       const [action, note] = turn
       const status = nextStatus({
         handover, action, side: other, revision: handover.revision, actedForOtherSide: false, signedInAt: this.now() / 1000, now: this.now(),
       })
       const voice: Actor = {
-        userId: '', name: SAMPLE_VOICE[other], role: 'operator', signedInAt: 0, workspaceId: partnerId, workspaceName: String(partner.name),
+        ...SAMPLE_VOICE[other], userId: '', role: 'operator', signedInAt: 0, workspaceId: partnerId, workspaceName: String(partner.name),
       }
       await this.record(q, voice, handover, other, action, status, note)
       const after = await this.load(q, actor, id)
@@ -448,25 +493,25 @@ export class Store {
   }
 
   private async record(q: Query, actor: Actor, h: Handover, side: Side, action: Action, status: Status, note: string): Promise<void> {
-    const [last] = await q<Row>(`SELECT * FROM handover_event WHERE handover_id = $1 ORDER BY seq DESC LIMIT 1`, [h.id])
-    await this.addEvent(q, h.id, last ? toEvent(last) : null, { side, actor, action, note })
+    await this.addEvent(q, h.id, { side, actor, action, note })
     await q(
       `UPDATE handover SET status = $2, revision = revision + 1,
+              risk = CASE WHEN $3 = 'flag' THEN 'high' ELSE risk END,
               grant_ref = CASE WHEN $3 = 'grant' THEN $4 ELSE grant_ref END,
               removal_ref = CASE WHEN $3 = 'remove' THEN $4 ELSE removal_ref END WHERE id = $1`,
       [h.id, status, action, note],
     )
   }
 
-  private async addEvent(q: Query, handoverId: string, last: LedgerEvent | null, e: { side: Side; actor: Actor; action: Action; note: string; at?: number }) {
-    const sealed = seal(handoverId, last, {
-      at: new Date(e.at ?? this.now()).toISOString(), side: e.side, company: e.actor.workspaceName, actor: e.actor.name, action: e.action, note: e.note,
+  private async addEvent(q: Query, handoverId: string, e: { side: Side; actor: Actor; action: Action; note: string; at?: number }): Promise<void> {
+    const [last] = await q<Row>(`SELECT * FROM handover_event WHERE handover_id = $1 ORDER BY seq DESC LIMIT 1`, [handoverId])
+    const sealed = seal(handoverId, last ? toEvent(last) : null, {
+      at: new Date(e.at ?? this.now()).toISOString(), side: e.side, company: e.actor.workspaceName, actor: e.actor.name, actorEmail: e.actor.email, action: e.action, note: e.note,
     })
     await q(
-      `INSERT INTO handover_event (handover_id, seq, at, side, company, actor, actor_user_id, action, note, prev, digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [handoverId, sealed.seq, sealed.at, sealed.side, sealed.company, sealed.actor, e.actor.userId || null, sealed.action, sealed.note, sealed.prev, sealed.digest],
+      `INSERT INTO handover_event (handover_id, seq, at, side, company, actor, actor_email, actor_user_id, action, note, prev, digest) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [handoverId, sealed.seq, sealed.at, sealed.side, sealed.company, sealed.actor, sealed.actorEmail, e.actor.userId || null, sealed.action, sealed.note, sealed.prev, sealed.digest],
     )
-    return sealed
   }
 
   private view(h: Loaded, actor: Actor): HandoverView {
@@ -476,7 +521,7 @@ export class Store {
     return {
       ...shown, side, samplePartner: partnerSample, partner: side === 'agency' ? h.clientName : h.agencyName, holder: holder(h, now), overdue: isOverdue(h, now), lapsed: isLapsed(h, now),
       actions: actor.role === 'auditor' ? [] : allowedActions(h, side, now),
-      needsStepUp: h.status === 'requested' && side === 'client' && needsStepUp(h.risk, actor.signedInAt, now),
+      needsStepUp: (h.status === 'requested' || h.status === 'active') && side === 'client' && needsStepUp(h.risk, actor.signedInAt, now),
     }
   }
 
@@ -501,87 +546,22 @@ export class Store {
       if (secret) throw conflict('shown_once', 'That was already created, and it can be shown only once. Make a new one.')
       return { result: JSON.parse(String(claimed.response)) as T, repeated: true }
     }
+    let result: T
     try {
-      const result = await work()
-      await this.db.transaction('system', (q) => q(`UPDATE idempotency SET response = $3 WHERE user_id = $1 AND key = $2`, [userId, key, secret ? 'null' : JSON.stringify(result ?? null)]))
-      return { result, repeated: false }
+      result = await work()
     } catch (e) {
       await this.db.transaction('system', (q) => q(`DELETE FROM idempotency WHERE user_id = $1 AND key = $2`, [userId, key])).catch(() => {})
       throw e
     }
+    // From here on the work is done. If saving the answer fails, the key stays, so a repeat cannot act again.
+    await this.db
+      .transaction('system', (q) => q(`UPDATE idempotency SET response = $3 WHERE user_id = $1 AND key = $2`, [userId, key, secret ? 'null' : JSON.stringify(result ?? null)]))
+      .catch(() => {})
+    return { result, repeated: false }
   }
 
   private scoped<T>(actor: Actor, work: (q: Query) => Promise<T>): Promise<T> {
     return this.db.transaction({ workspaceId: actor.workspaceId }, work)
-  }
-
-  // ---- Sample data ------------------------------------------------------------
-
-  /**
-   * Fills a new workspace with a made-up partner, so one person can try every step
-   * of their own side. Nobody can sign in to the partner: it has no members.
-   */
-  private async addSample(q: Query, workspaceId: string, workspaceName: string, side: Side): Promise<void> {
-    const partnerName = side === 'client' ? 'Northlight Digital' : 'Meridian Foods'
-    const partner = first(await q<{ id: string }>(`INSERT INTO workspace (name, sample) VALUES ($1, true) RETURNING id`, [partnerName])).id
-    const agencyId = side === 'agency' ? workspaceId : partner
-    const clientId = side === 'client' ? workspaceId : partner
-    const connection = first(await q<{ id: string }>(`INSERT INTO connection (agency_id, client_id) VALUES ($1,$2) RETURNING id`, [agencyId, clientId])).id
-    const now = this.now()
-    const day = 86_400_000
-    const voice = (s: Side, name: string): Actor => ({
-      userId: '', name, role: 'operator', signedInAt: 0, workspaceId: s === 'agency' ? agencyId : clientId,
-      workspaceName: s === side ? workspaceName : partnerName,
-    })
-    const agency = voice('agency', SAMPLE_VOICE.agency)
-    const client = voice('client', SAMPLE_VOICE.client)
-    const people = new Map<string, string>()
-    for (const [name, title] of [['Kavya Iyer', 'Marketo consultant'], ['Daniel Brooks', 'Salesforce developer'], ['Neha Kulkarni', 'Paid media lead']] as const) {
-      people.set(name, first(await q<{ id: string }>(`INSERT INTO person (workspace_id, name, title) VALUES ($1,$2,$3) RETURNING id`, [agencyId, name, title])).id)
-    }
-    type Step = [Action, number, string]
-    const add = async (person: string, system: string, level: string, risk: Risk, dueInDays: number, status: Status, steps: Step[]) => {
-      const reason = steps[0]![2]
-      const grant = steps.find(([a]) => a === 'grant')?.[2] ?? null
-      const removal = steps.find(([a]) => a === 'remove')?.[2] ?? null
-      const { id } = first(
-        await q<{ id: string }>(
-          `INSERT INTO handover (connection_id, agency_id, client_id, person_id, person_name, system, access_level, reason, risk, due_on, status, revision, grant_ref, removal_ref, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
-          [connection, agencyId, clientId, people.get(person), person, system, level, reason, risk, new Date(now + dueInDays * day).toISOString(), status, steps.length, grant, removal, new Date(now - steps[0]![1] * day).toISOString()],
-        ),
-      )
-      let last: LedgerEvent | null = null
-      for (const [action, daysAgo, note] of steps) {
-        const s: Side = action === 'request' || action === 'return' || action === 'withdraw' ? 'agency' : 'client'
-        last = await this.addEvent(q, id, last, { side: s, actor: s === 'agency' ? agency : client, action, note, at: now - daysAgo * day })
-      }
-    }
-    await add('Kavya Iyer', 'Marketo Engage', 'Admin role', 'high', 21, 'requested', [
-      ['request', 0.2, 'Move 14 nurture programs to the new lead scoring model'],
-    ])
-    await add('Daniel Brooks', 'Salesforce', 'Campaign and lead edit permission set', 'standard', 30, 'approved', [
-      ['request', 2, 'Fix the campaign member sync before the January launch'],
-      ['approve', 1, 'Agreed for the January launch'],
-    ])
-    await add('Neha Kulkarni', 'Google Ads', 'Standard access, one account', 'standard', -4, 'active', [
-      ['request', 40, 'Run the festive season search campaigns'],
-      ['approve', 39, 'Approved for the festive season'],
-      ['grant', 38, 'CHG-2207, access switched on'],
-    ])
-    await add('Kavya Iyer', 'Marketing Cloud', 'Content Builder editor', 'standard', 3, 'returned', [
-      ['request', 25, 'Build three onboarding emails'],
-      ['approve', 24, 'Approved for the onboarding project'],
-      ['grant', 24, 'CHG-2231, access switched on'],
-      ['return', 1, 'Emails delivered and saved log-ins cleared'],
-    ])
-    await add('Daniel Brooks', 'Salesforce', 'Read-only report access', 'standard', -12, 'closed', [
-      ['request', 60, 'Quarterly pipeline review'],
-      ['approve', 59, 'Approved for the review'],
-      ['grant', 59, 'CHG-2158, access switched on'],
-      ['return', 14, 'Review finished'],
-      ['remove', 13, 'CHG-2260, user deactivated'],
-    ])
   }
 }
 

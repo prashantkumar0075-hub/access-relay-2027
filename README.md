@@ -38,7 +38,7 @@ npm run new-key     # prints a value for SSOJET_SESSION_ENCRYPTION_KEY
 
 **4.** Start it with `npm start` and open http://localhost:3000. If a setting is missing or unsafe, the page names it.
 
-The data is kept in `./data` by a built-in Postgres, so there is no database to install. A hosted copy uses a real one: set `DATABASE_URL` and run the [Dockerfile](Dockerfile), or `npm run build` and then `node dist/src/server.js`.
+The data is kept in `./data` by a built-in Postgres, so there is no database to install. A hosted copy uses a real one in `DATABASE_URL`. Import the repository in Vercel ([`vercel.json`](vercel.json) is ready), run the [Dockerfile](Dockerfile), or `npm run build` and then `node dist/src/server.js`.
 
 ## Try both sides with two people
 
@@ -57,21 +57,23 @@ Sign-in is the official [`@ssojet/express`](https://www.npmjs.com/package/@ssoje
 | --- | --- | --- |
 | Sign-in | SSOJet's hosted page, authorization code with PKCE. The app reads only verified ID-token claims. | [`src/http/app.ts`](src/http/app.ts) |
 | Going straight to your company's sign-in | The work email is passed as `login_hint`, and `connection` and `organization` links work too. | [`welcome.js`](public/js/views/welcome.js) |
-| Company membership | The `tenant_id` and `tenant_name` claims tie a workspace to an SSOJet organisation. Colleagues who arrive through it join by themselves, with the least access. | [`src/db/store.ts`](src/db/store.ts) |
-| A fresh sign-in for high-risk approvals | After 15 minutes the client has to sign in again (`prompt=login`), checked on the server against `auth_time`. | [`src/domain/handover.ts`](src/domain/handover.ts) |
-| Blocked users lose access | Every API call goes through `getAccessToken`. Someone blocked in SSOJet fails the next renewal and is signed out here. | [`src/http/app.ts`](src/http/app.ts) |
+| Joining by company | An owner links the workspace to their SSOJet organisation. Colleagues who then sign in through it (`tenant_id` claim) join by themselves, with the least access. | [`src/db/store.ts`](src/db/store.ts) |
+| Who may link an organisation | Asked from SSOJet's Management API with `isTenantAdmin`, not read from the token, so an intern cannot claim the whole company. | [`src/auth/organisation.ts`](src/auth/organisation.ts) |
+| A fresh sign-in for high-risk approvals | After 15 minutes the client has to sign in again (`prompt=login` with `max_age=0`). The server checks `auth_time`, and a token without it counts as old. | [`src/domain/handover.ts`](src/domain/handover.ts) |
+| Blocked users lose access | Every API call goes through `getAccessToken`. Someone blocked in SSOJet fails the next renewal and is signed out here. An SSOJet outage is told apart from that and signs nobody out. | [`src/http/app.ts`](src/http/app.ts) |
 | Sign-out | `POST` only, so another site cannot sign you out with a link. | [`src/http/app.ts`](src/http/app.ts) |
 | Key rotation | Several session keys can be active, so changing one signs nobody out. | [`src/auth/config.ts`](src/auth/config.ts) |
-| Invites | A colleague needs both the link and the exact address SSOJet verified. | [`src/db/store.ts`](src/db/store.ts) |
+| Invites | A colleague needs the secret link and has to sign in with the invited address. An address that SSOJet marks as unverified is refused. | [`src/db/store.ts`](src/db/store.ts) |
 
-To get the organisation claims, add `tenant_id` and `tenant_name` to the application's ID-token template in SSOJet. Without them everything still works, and colleagues join by invite.
+Joining by company is optional. It needs `tenant_id` and `tenant_name` in the application's ID-token template, and a machine-to-machine application for the two `SSOJET_MANAGEMENT_` settings. Without them, colleagues join by invite.
 
 ## What keeps it honest
 
-- **Two companies, two people.** Someone who belongs to both cannot act for both sides of one handover.
+- **Two companies, two people.** Someone who belongs to both cannot ask for access and then approve it. They can only ever stop or recall it.
+- **The client has the last word on risk.** Admin rights, exports and billing always count as high risk, and the client can mark anything else.
 - **The lifecycle is a table.** [`handover.ts`](src/domain/handover.ts) lists every step, who may take it and from where. Nothing else can happen.
-- **Companies are kept apart twice.** Each query names the company, and Postgres row-level security enforces it again. A test reads every table without a filter and finds only its own rows.
-- **The record is append-only.** Each line seals the one before it, and a database trigger refuses edits. `npm run verify-evidence -- file.json` checks a downloaded file with no network.
+- **Companies are kept apart by the database.** Postgres row-level security limits each request to one company, on top of the checks in code. A test reads every table without a filter and finds only its own rows.
+- **The record is append-only.** Each line seals the one before it, and database triggers refuse edits and deletes. `npm run verify-evidence -- file.json key.pem` checks a downloaded file with no network, using the server's public key from `/evidence-key`.
 - **Retries are safe.** A double click or a lost connection acts once. Two people pressing at the same moment get one result and one clear message.
 - **No credentials, ever.** The app does not store logins to client systems, and refuses notes that look like a pasted password.
 
@@ -88,7 +90,7 @@ They cover the lifecycle, the record, tenant isolation, races, and full sign-in 
 ## Limits
 
 - Access Relay records handovers. It does not log in to Salesforce or Marketo, so the client still removes the user there and then confirms it.
-- The signed file proves what was recorded here and that nothing was changed since. It cannot prove what happened inside another system.
+- The signed file shows what was recorded here and that nothing was changed since. It cannot prove what happened inside another system.
 - Invites are links you send yourself. The app sends no email.
 - How quickly a block in SSOJet reaches the app depends on the lifetime of the access token.
 - Rate limits are kept in memory, so each server counts for itself.

@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs'
-import { PGlite } from '@electric-sql/pglite'
+import { createHash } from 'node:crypto'
 import pg from 'pg'
+import { SCHEMA } from './schema.js'
 
 export type Row = Record<string, unknown>
 export interface Query {
@@ -25,13 +25,11 @@ async function enter(q: Query, scope: Scope): Promise<void> {
   await q('SET LOCAL ROLE access_relay_app')
 }
 
-// The compiled file sits in dist/src/db, and the schema stays in src/db.
-const schema = () => readFileSync(new URL('../../../src/db/schema.sql', import.meta.url), 'utf8')
-
 /** Runs in this process. `dir` keeps the data on disk; without it the data is gone on exit. */
 export async function embeddedDatabase(dir?: string): Promise<Database> {
+  const { PGlite } = await import('@electric-sql/pglite')
   const lite = await PGlite.create(dir ? { dataDir: dir } : {})
-  await lite.exec(schema())
+  await lite.exec(SCHEMA)
   return {
     transaction: (scope, work) =>
       lite.transaction(async (tx) => {
@@ -46,15 +44,7 @@ export async function embeddedDatabase(dir?: string): Promise<Database> {
 export async function serverDatabase(url: string): Promise<Database> {
   const pool = new pg.Pool({ connectionString: url, max: 8, connectionTimeoutMillis: 10_000, idleTimeoutMillis: 30_000 })
   pool.on('error', (e) => console.error('Lost an idle database connection:', e.message))
-  const setup = await pool.connect()
-  try {
-    // Two servers starting together must not run the schema at the same time.
-    await setup.query('SELECT pg_advisory_lock(727001)')
-    await setup.query(schema())
-  } finally {
-    await setup.query('SELECT pg_advisory_unlock(727001)').catch(() => {})
-    setup.release()
-  }
+  await prepare(pool)
   return {
     async transaction(scope, work) {
       const client = await pool.connect()
@@ -74,5 +64,28 @@ export async function serverDatabase(url: string): Promise<Database> {
       }
     },
     close: () => pool.end(),
+  }
+}
+
+/** Brings the tables up to date. A server that finds its own version already there changes nothing. */
+async function prepare(pool: pg.Pool): Promise<void> {
+  const version = createHash('sha256').update(SCHEMA).digest('hex')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    // Two servers starting together must not do this at the same time.
+    await client.query('SELECT pg_advisory_xact_lock(727001)')
+    const { rows } = await client.query<{ known: string | null }>(`SELECT to_regclass('server_key') AS known`)
+    const current = rows[0]?.known ? (await client.query<{ value: string }>(`SELECT value FROM server_key WHERE name = 'schema'`)).rows[0]?.value : undefined
+    if (current !== version) {
+      await client.query(SCHEMA)
+      await client.query(`INSERT INTO server_key (name, value) VALUES ('schema', $1) ON CONFLICT (name) DO UPDATE SET value = excluded.value`, [version])
+    }
+    await client.query('COMMIT')
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw e
+  } finally {
+    client.release()
   }
 }

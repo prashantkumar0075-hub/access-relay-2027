@@ -37,3 +37,10 @@ jobs:
       - run: psql postgresql://postgres:ci-only@localhost:5432/postgres -c "CREATE ROLE relay LOGIN CREATEDB CREATEROLE PASSWORD 'ci-only'"
       - run: npm ci --ignore-scripts
       - run: npm test
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t access-relay .

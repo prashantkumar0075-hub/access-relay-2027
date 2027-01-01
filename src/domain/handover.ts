@@ -19,11 +19,14 @@ interface Rule {
  * without waiting for the agency to hand it back.
  */
 export const RULES: Record<Exclude<Action, 'request'>, Rule> = {
+  // The agency says how risky a request is, so the client has to be able to disagree.
+  flag: { from: ['requested'], to: 'requested', by: ['client'] },
   approve: { from: ['requested'], to: 'approved', by: ['client'] },
   // Also after approval: until it is switched on, the client can still change its mind.
   decline: { from: ['requested', 'approved'], to: 'declined', by: ['client'] },
   withdraw: { from: ['requested', 'approved'], to: 'withdrawn', by: ['agency'] },
   grant: { from: ['approved'], to: 'active', by: ['client'] },
+  extend: { from: ['active'], to: 'active', by: ['client'] },
   recall: { from: ['active'], to: 'recalled', by: ['agency', 'client'] },
   return: { from: ['active', 'recalled'], to: 'returned', by: ['agency'] },
   remove: { from: ['active', 'recalled', 'returned'], to: 'closed', by: ['client'] },
@@ -32,6 +35,9 @@ export const RULES: Record<Exclude<Action, 'request'>, Rule> = {
 /** High-risk approvals need a sign-in at most this old. */
 export const STEP_UP_SECONDS = 15 * 60
 export const MAX_DAYS = 365
+
+/** Access that is high risk whatever the agency ticked. */
+export const soundsPowerful = (accessLevel: string) => /\b(admin\w*|owner|super ?user|full|all data|export\w*|billing|api|root)\b/i.test(accessLevel)
 
 /** Statuses in which the person can still get into the client's system. */
 export const LIVE: readonly Status[] = ['active', 'recalled', 'returned']
@@ -74,6 +80,7 @@ export function holder(h: Pick<Handover, 'status' | 'dueOn'>, now: number): Side
 export function allowedActions(h: Stored, side: Side, now: number): Exclude<Action, 'request'>[] {
   const actions = (Object.keys(RULES) as Exclude<Action, 'request'>[]).filter((action) => {
     const rule = RULES[action]
+    if (action === 'flag' && h.risk === 'high') return false
     return rule.by.includes(side) && rule.from.includes(h.status)
   })
   return isLapsed(h, now) ? actions.filter((a) => a === 'decline' || a === 'withdraw') : actions
@@ -107,8 +114,8 @@ export function nextStatus(input: {
   if (input.actedForOtherSide) {
     throw forbidden('both_sides', 'You already acted for the other company on this handover. A different person has to take this step.')
   }
-  if (action === 'approve' && h.risk === 'high' && needsStepUp(h.risk, input.signedInAt, now)) {
-    throw forbidden('step_up', 'High-risk access needs a fresh sign-in. Confirm it is you with SSOJet, then approve.')
+  if ((action === 'approve' || action === 'extend') && needsStepUp(h.risk, input.signedInAt, now)) {
+    throw forbidden('step_up', 'High-risk access needs a fresh sign-in. Confirm it is you with SSOJet, then try again.')
   }
   return rule.to
 }

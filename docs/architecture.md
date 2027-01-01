@@ -33,6 +33,7 @@ requested ─► approved ─► active ─► returned ─► closed
 ```
 
 - Only the client can close a handover, because only the client can look in the system.
+- While it is active, the client can move the end date. That needs a fresh sign-in when the access is high risk.
 - The client never has to wait for the agency. Closing without a hand-back is allowed, and the track shows it.
 - A request whose end date has passed can only be stopped. Live access past its end date can always be closed, since that is when it matters most.
 
@@ -40,17 +41,17 @@ requested ─► approved ─► active ─► returned ─► closed
 
 Requests for a workspace run as the role `access_relay_app`, which owns no tables, with the workspace in a transaction-local setting. Row-level security policies compare each row with it. A query that forgets its `WHERE` still returns one company's rows.
 
-The `system` scope skips this. Only five jobs use it: recording a sign-in, looking up membership, creating a workspace, and redeeming an invite or a code. Each of them has to look across companies to do its work.
+The `system` scope skips this. It is used where the work is not about one company: recording a sign-in, looking up membership, creating a workspace, redeeming an invite or a code, linking an organisation, the signing key, and remembering repeated requests.
 
 ## Concurrency
 
 - Each step locks the handover row and compares its `revision` with the one the person was looking at. The loser of a race gets `409 stale` and sees the latest version.
 - A recall for one person or one client locks all of their open handovers in one transaction. It happens completely or not at all.
-- Writes carry an `Idempotency-Key`. A repeat returns the first answer. If the server stops halfway, a repeat is told to check the board instead of acting twice.
+- Writes carry an `Idempotency-Key`. A repeat returns the first answer. If the server stops halfway or the answer cannot be saved, a repeat is told to check the board instead of acting twice.
 
 ## The record
 
-Each event stores the SHA-256 of its own content together with the previous event's hash. A trigger refuses updates, and the app's role has no right to delete. A downloaded file is signed with the server's Ed25519 key, whose public half is at `/evidence-key`.
+Each event stores the SHA-256 of its own content together with the previous event's hash. Triggers refuse updates, deletes and truncation. A downloaded file is signed as a whole with the server's Ed25519 key, so an added field breaks it too, and the public half is at `/evidence-key`. Files with sample data say so.
 
 Someone with full control of the database server could still replace everything, including the key. Files that were already downloaded would then no longer match, which is why both companies can keep their own copy.
 

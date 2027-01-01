@@ -4,12 +4,13 @@ import { track } from '../track.js'
 import { isLive, isOver, standing } from '../words.js'
 
 export async function board({ ws, base }) {
-  const { handovers, asks } = await get(`/workspaces/${ws.id}/board`)
+  const { handovers, asks, older } = await get(`/workspaces/${ws.id}/board`)
   const live = handovers.filter(isLive)
   const overdue = live.filter((x) => x.overdue)
   const people = new Set(live.map((x) => `${x.personName}|${x.agencyName}`)).size
+  const mine = handovers.filter((x) => !isOver(x) && x.holder === x.side)
+  const late = overdue.filter((x) => x.holder !== x.side)
   const current = handovers.filter((x) => !isOver(x) && !x.overdue)
-  const mine = current.filter((x) => x.holder === x.side)
   const inUse = current.filter((x) => !x.holder)
   const theirs = current.filter((x) => x.holder && x.holder !== x.side)
   const over = handovers.filter(isOver)
@@ -27,11 +28,11 @@ export async function board({ ws, base }) {
         handovers.length ? h('a', { class: 'button plain', href: `/api/workspaces/${ws.id}/register.csv`, download: '' }, 'Download register') : null)),
     handovers.length
       ? [
-          overdue.length ? group('Should have ended', overdue) : null,
+          late.length ? group('Should have ended', late) : null,
           group('Waiting for you', mine, 'Nothing needs you.'),
           theirs.length ? group('Waiting for the other company', theirs) : null,
           inUse.length ? group('In use', inUse) : null,
-          over.length ? h('details', { class: 'group' }, h('summary', null, h('h2', null, 'Finished', h('span', { class: 'count' }, String(over.length)))), rows(over)) : null,
+          over.length ? h('details', { class: 'group' }, h('summary', null, h('h2', null, 'Finished', h('span', { class: 'count' }, String(over.length + older)))), rows(over), older ? h('p', { class: 'hint' }, `The newest ${over.length} are shown. The register holds all of them.`) : null) : null,
         ]
       : h('div', { class: 'panel' }, h('h2', null, 'No handovers yet'),
           h('ol', null,

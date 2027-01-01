@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AppError } from '../src/domain/errors.js'
-import { allowedActions, holder, isLapsed, isOverdue, nextStatus, RULES } from '../src/domain/handover.js'
+import { allowedActions, holder, isLapsed, isOverdue, nextStatus, RULES, soundsPowerful } from '../src/domain/handover.js'
 import * as input from '../src/domain/input.js'
 import { checkEvidence, firstBreak, issueEvidence, newSigningKey, seal } from '../src/domain/ledger.js'
 import type { Handover, LedgerEvent, Side, Status } from '../src/domain/types.js'
@@ -64,12 +64,15 @@ test('stale versions, acting for both sides and old sign-ins are refused', () =>
   assert.throws(() => step(risky, 'approve', 'client', { signedInAt: NOW / 1000 - 901 }), code('step_up'))
   assert.equal(step(risky, 'approve', 'client', { signedInAt: NOW / 1000 - 899 }), 'approved')
   assert.equal(step(risky, 'decline', 'client', { signedInAt: 0 }), 'declined')
+  assert.throws(() => step({ ...risky, status: 'active' }, 'extend', 'client', { signedInAt: 0 }), code('step_up'))
+  for (const level of ['System Administrator', 'Full export', 'Billing contact', 'Account owner']) assert.ok(soundsPowerful(level), level)
+  for (const level of ['Read-only report access', 'Content Builder editor']) assert.ok(!soundsPowerful(level), level)
 })
 
 const chain = (): LedgerEvent[] => {
   const at = new Date(NOW).toISOString()
-  const one = seal('h1', null, { at, side: 'agency', company: 'Brightlane', actor: 'Asha', action: 'request', note: 'Audit' })
-  const two = seal('h1', one, { at, side: 'client', company: 'Kestrel Foods', actor: 'Meera', action: 'approve', note: 'Fine' })
+  const one = seal('h1', null, { at, side: 'agency', company: 'Brightlane', actor: 'Asha', actorEmail: 'asha@brightlane.example', action: 'request', note: 'Audit' })
+  const two = seal('h1', one, { at, side: 'client', company: 'Kestrel Foods', actor: 'Meera', actorEmail: 'meera@kestrel.example', action: 'approve', note: 'Fine' })
   return [one, two]
 }
 
@@ -84,14 +87,18 @@ test('the record shows any edit, removal, swap or move to another handover', () 
 
 test('an evidence file fails when its facts, records, length or signer change', () => {
   const key = newSigningKey()
-  const pack = issueEvidence(handover({ status: 'approved', revision: 2 }), chain(), key, NOW)
+  const issue = (privatePem: string) => issueEvidence({ handover: handover({ status: 'approved', revision: 2 }), events: chain(), sample: false, privatePem, now: NOW })
+  const pack = issue(key)
   assert.deepEqual(checkEvidence(pack, pack.publicKey), [])
   const round = JSON.parse(JSON.stringify(pack)) as typeof pack
   assert.deepEqual(checkEvidence(round), [])
   assert.ok(checkEvidence({ ...pack, handover: { ...pack.handover, accessLevel: 'Admin' } }).length)
   assert.ok(checkEvidence({ ...pack, issuedAt: new Date(NOW + 1).toISOString() }).length)
   assert.ok(checkEvidence({ ...pack, events: pack.events.slice(0, 1) }).length)
-  const forged = issueEvidence(handover({ status: 'approved', revision: 2 }), chain(), newSigningKey(), NOW)
+  for (const extra of [{ approvedBy: 'CEO' }, { sample: true }, { events: [{ ...pack.events[0]!, boss: 'yes' }, pack.events[1]!] }]) {
+    assert.ok(checkEvidence({ ...pack, ...extra } as typeof pack).length, JSON.stringify(Object.keys(extra)))
+  }
+  const forged = issue(newSigningKey())
   assert.deepEqual(checkEvidence(forged), [])
   assert.equal(checkEvidence(forged, pack.publicKey).length, 1)
 })

@@ -1,7 +1,8 @@
 import { Router, type Request } from 'express'
 import { identityFrom } from '../auth/identity.js'
+import type { OrganisationAdminCheck } from '../auth/organisation.js'
 import type { Store, User } from '../db/store.js'
-import { AppError, badInput } from '../domain/errors.js'
+import { AppError, badInput, forbidden } from '../domain/errors.js'
 import { RULES } from '../domain/handover.js'
 import * as input from '../domain/input.js'
 import { ROLES, SYSTEMS, type Action, type Actor } from '../domain/types.js'
@@ -12,7 +13,7 @@ type Step = Exclude<Action, 'request'>
 const STEPS = Object.keys(RULES) as Step[]
 
 /** Everything under /api. By now the request has a verified, still valid SSOJet sign-in. */
-export function api(store: Store): Router {
+export function api(store: Store, isOrganisationAdmin: OrganisationAdminCheck | null): Router {
   const router = Router()
   const writes = new RateLimit(120, 60_000)
   const guesses = new RateLimit(10, 10 * 60_000)
@@ -50,7 +51,7 @@ export function api(store: Store): Router {
 
   write('/workspaces', async (req, body) => {
     const sample = body.sample === 'agency' || body.sample === 'client' ? body.sample : null
-    return store.createWorkspace((await user(req)).id, input.text(body, 'name', 'Company name', 80), identity(req).tenantId, sample)
+    return store.createWorkspace((await user(req)).id, input.text(body, 'name', 'Company name', 80), sample)
   })
 
   write('/invites/accept', async (req, body) => {
@@ -67,12 +68,20 @@ export function api(store: Store): Router {
   })
   router.get(`${ws}/people`, async (req, res) => void res.json({ people: await store.people(await actor(req)) }))
   router.get(`${ws}/companies`, async (req, res) => void res.json({ companies: await store.companies(await actor(req)) }))
-  router.get(`${ws}/team`, async (req, res) => void res.json(await store.team(await actor(req))))
+  router.get(`${ws}/team`, async (req, res) => {
+    const a = await actor(req)
+    const { tenantId, tenantName } = identity(req)
+    const linked = await store.linkedOrganisation(a)
+    res.json({
+      ...(await store.team(a)),
+      organisation: { name: tenantName, linked: linked !== null, yours: linked !== null && linked === tenantId, canLink: Boolean(isOrganisationAdmin && tenantId) },
+    })
+  })
   router.get(`${ws}/handovers/:id`, async (req, res) => void res.json(await store.handover(await actor(req), input.uuid(req.params.id, 'The handover'))))
 
   router.get(`${ws}/register.csv`, async (req, res) => {
-    const { handovers } = await store.board(await actor(req))
-    res.attachment('access-register.csv').type('text/csv').send(toCsv(handovers))
+    const rows = await store.register(await actor(req))
+    res.attachment('access-register.csv').type('text/csv').send(toCsv(rows))
   })
   router.get(`${ws}/handovers/:id/evidence`, async (req, res) => {
     const pack = await store.evidence(await actor(req), input.uuid(req.params.id, 'The handover'))
@@ -92,7 +101,8 @@ export function api(store: Store): Router {
   )
   write(`${ws}/handovers/:id/steps`, async (req, body) => {
     const action = input.oneOf<Step>(body, 'action', 'The step', STEPS)
-    return store.act(await actor(req), input.uuid(req.params.id, 'The handover'), action, input.whole(body, 'revision', 'The version'), input.note(body, 'note', NOTE_LABEL[action]))
+    return store.act(await actor(req), input.uuid(req.params.id, 'The handover'), action, input.whole(body, 'revision', 'The version'), input.note(body, 'note', NOTE_LABEL[action]),
+      action === 'extend' ? input.endDate(body, 'dueOn', Date.now()) : undefined)
   })
   write(`${ws}/handovers/:id/sample-turn`, async (req) => store.samplePartnerTurn(await actor(req), input.uuid(req.params.id, 'The handover')))
 
@@ -105,8 +115,8 @@ export function api(store: Store): Router {
     guesses.take(a.userId)
     return store.redeemCode(a, input.text(body, 'code', 'Code', 40))
   })
-  write(`${ws}/companies/:id/end`, async (req, body) =>
-    store.endConnection(await actor(req), input.uuid(req.params.id, 'The company'), input.note(body, 'reason', 'Reason')),
+  write(`${ws}/companies/:id/end`, async (req) =>
+    store.endConnection(await actor(req), input.uuid(req.params.id, 'The company')),
   )
 
   write(`${ws}/invites`, async (req, body) => store.invite(await actor(req), input.email(body, 'email'), input.oneOf(body, 'role', 'Role', ROLES)), true)
@@ -115,15 +125,29 @@ export function api(store: Store): Router {
     store.changeRole(await actor(req), input.uuid(req.params.id, 'The person'), body.role === null ? null : input.oneOf(body, 'role', 'Role', ROLES)),
   )
 
+  write(`${ws}/organisation`, async (req, body) => {
+    const a = await actor(req)
+    const { sub, tenantId } = identity(req)
+    if (body.link !== true) return store.linkOrganisation(a, null)
+    if (!isOrganisationAdmin || !tenantId) throw forbidden('no_organisation', 'Linking needs an SSOJet organisation and is not set up for this sign-in.')
+    const isAdmin = await isOrganisationAdmin(tenantId, sub).catch(() => {
+      throw new AppError(503, 'organisation_unknown', 'SSOJet could not confirm your role in the organisation. Nothing was changed.')
+    })
+    if (!isAdmin) throw forbidden('not_organisation_admin', 'Only an owner or admin of the organisation in SSOJet can link it.')
+    return store.linkOrganisation(a, tenantId)
+  })
+
   router.use((_req, _res, next) => next(new AppError(404, 'not_found', 'That address does not exist.')))
   return router
 }
 
 const NOTE_LABEL: Record<Step, string> = {
+  flag: 'Reason',
   approve: 'Reason for approving',
   decline: 'Reason for declining',
   withdraw: 'Reason for withdrawing',
   grant: 'Ticket or note',
+  extend: 'Reason for more time',
   recall: 'Reason for the recall',
   return: 'What was handed back',
   remove: 'Ticket or note',

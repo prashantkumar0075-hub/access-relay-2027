@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { CallbackError, getAccessToken, requiresAuth, ssojet } from '@ssojet/express'
 import express, { type ErrorRequestHandler, type Express, type Request, type RequestHandler } from 'express'
 import type { AuthSetup } from '../auth/config.js'
+import type { OrganisationAdminCheck } from '../auth/organisation.js'
 import type { Store } from '../db/store.js'
 import { AppError } from '../domain/errors.js'
 import { publicKeyOf } from '../domain/ledger.js'
@@ -13,12 +14,14 @@ const PUBLIC = fileURLToPath(new URL('../../../public', import.meta.url))
 export interface AppOptions {
   store: Store
   auth: AuthSetup
+  /** Without it, no workspace can be linked to an SSOJet organisation. */
+  isOrganisationAdmin?: OrganisationAdminCheck | null
   /** Shown as a banner when sign-in is the local practice provider. */
   practice?: boolean
   log?: (line: string) => void
 }
 
-export function createApp({ store, auth, practice = false, log = console.error }: AppOptions): Express {
+export function createApp({ store, auth, isOrganisationAdmin = null, practice = false, log = console.error }: AppOptions): Express {
   const app = express()
   app.disable('x-powered-by')
   app.use(securityHeaders(auth.ready && auth.config.appBaseUrl.startsWith('https:')))
@@ -39,12 +42,14 @@ export function createApp({ store, auth, practice = false, log = console.error }
     app.use(
       ssojet({
         ...auth.config,
+        // A fresh sign-in has to prove its age: with max_age, OpenID Connect requires auth_time in the token.
+        authorizationParams: (req) => (req.query.prompt === 'login' ? { max_age: '0' } : undefined),
         // Signing out changes something, so another site must not be able to trigger it with a link.
         logout: { allowGet: false },
         onError: (e) => log(`Sign-in failed: ${e instanceof CallbackError ? e.code : 'error'} ${describe(e)}`),
       }),
     )
-    app.use('/api', requiresAuth(), noStore, sameOrigin(auth.config.appBaseUrl), stillSignedIn, express.json({ limit: '16kb' }), api(store))
+    app.use('/api', requiresAuth(), noStore, sameOrigin(auth.config.appBaseUrl), stillSignedIn, express.json({ limit: '16kb' }), api(store, isOrganisationAdmin))
   } else {
     app.use(['/api', '/auth'], (_req, _res, next) => next(new AppError(503, 'not_configured', 'Sign-in is not set up on this server yet.')))
   }
@@ -73,11 +78,12 @@ const stillSignedIn: RequestHandler = async (req, res, next) => {
     await getAccessToken(req, res)
     next()
   } catch (e) {
-    const unreachable = e instanceof Error && e.cause !== undefined
+    // Only a clear refusal ends the session. An outage or a rate limit must not look like being signed out.
+    const refused = e instanceof Error && /"invalid_grant"|no refresh token/.test(e.message)
     next(
-      unreachable
-        ? new AppError(503, 'sign_in_unavailable', 'SSOJet cannot be reached right now. Nothing was changed. Try again in a minute.')
-        : new AppError(401, 'session_over', 'Your sign-in has ended. Sign in again to continue.'),
+      refused
+        ? new AppError(401, 'session_over', 'Your sign-in has ended. Sign in again to continue.')
+        : new AppError(503, 'sign_in_unavailable', 'SSOJet cannot be reached right now. Nothing was changed. Try again in a minute.'),
     )
   }
 }
@@ -107,15 +113,19 @@ const friendlyCallback: RequestHandler = (req, res, next) => {
   next()
 }
 
+export const SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+}
+
 function securityHeaders(https: boolean): RequestHandler {
   return (_req, res, next) => {
     res.set({
-      'Content-Security-Policy':
-        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'same-origin',
-      'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-      'Cross-Origin-Opener-Policy': 'same-origin',
+      ...SECURITY_HEADERS,
       ...(https ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
     })
     next()

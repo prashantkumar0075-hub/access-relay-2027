@@ -18,10 +18,12 @@ export type Risk = 'standard' | 'high'
 
 export type Action =
   | 'request'
+  | 'flag'
   | 'approve'
   | 'decline'
   | 'withdraw'
   | 'grant'
+  | 'extend'
   | 'recall'
   | 'return'
   | 'remove'
@@ -64,6 +66,7 @@ export interface LedgerEvent {
   side: Side
   company: string
   actor: string
+  actorEmail: string
   action: Action
   note: string
   prev: string
@@ -74,6 +77,7 @@ export interface LedgerEvent {
 export interface Actor {
   userId: string
   name: string
+  email: string
   workspaceId: string
   workspaceName: string
   role: Role

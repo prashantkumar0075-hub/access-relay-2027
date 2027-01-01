@@ -17,11 +17,18 @@ export interface Persona {
   claims?: Record<string, unknown>
 }
 
+const BRIGHTLANE = { tenant_id: 'practice-brightlane', tenant_name: 'Brightlane' }
+const KESTREL = { tenant_id: 'practice-kestrel', tenant_name: 'Kestrel Foods' }
+
+/** Stands in for SSOJet's Management API: Asha and Meera run their organisations. */
+export const practiceAdmin = async (tenantId: string, sub: string) =>
+  PERSONAS.some((p) => ['asha', 'meera'].includes(p.id) && sub === `practice|${p.id}` && p.claims?.tenant_id === tenantId)
+
 export const PERSONAS: Persona[] = [
-  { id: 'asha', name: 'Asha Nair', email: 'asha@brightlane.example', about: 'Delivery head at the agency, Brightlane' },
-  { id: 'rohan', name: 'Rohan Mehta', email: 'rohan@brightlane.example', about: 'Project lead at the agency, Brightlane' },
-  { id: 'meera', name: 'Meera Kapoor', email: 'meera@kestrelfoods.example', about: 'Salesforce owner at the client, Kestrel Foods' },
-  { id: 'vikram', name: 'Vikram Shah', email: 'vikram@kestrelfoods.example', about: 'Internal auditor at the client, Kestrel Foods' },
+  { id: 'asha', name: 'Asha Nair', email: 'asha@brightlane.example', about: 'Delivery head at the agency, Brightlane', claims: BRIGHTLANE },
+  { id: 'rohan', name: 'Rohan Mehta', email: 'rohan@brightlane.example', about: 'Project lead at the agency, Brightlane', claims: BRIGHTLANE },
+  { id: 'meera', name: 'Meera Kapoor', email: 'meera@kestrelfoods.example', about: 'Salesforce owner at the client, Kestrel Foods', claims: KESTREL },
+  { id: 'vikram', name: 'Vikram Shah', email: 'vikram@kestrelfoods.example', about: 'Internal auditor at the client, Kestrel Foods', claims: KESTREL },
 ]
 
 interface Grant { persona: Persona; nonce: string; challenge: string; redirectUri: string; authTime: number }
@@ -33,7 +40,7 @@ export interface PracticeProvider {
   block(personaId: string): void
   close(): Promise<void>
   /** Test switches. */
-  options: { refuseBodyClientId: boolean; accessTokenSeconds: number; extraClaims: Record<string, unknown> }
+  options: { refuseBodyClientId: boolean; tokenOutage: boolean; accessTokenSeconds: number; extraClaims: Record<string, unknown> }
   requests: { grantType: string; sentBodyClientId: boolean }[]
 }
 
@@ -51,7 +58,7 @@ export async function startPracticeProvider(
   const grants = new Map<string, Grant>()
   const refresh = new Map<string, Persona>()
   const blocked = new Set<string>()
-  const options = { refuseBodyClientId: false, accessTokenSeconds: 3600, extraClaims: {} as Record<string, unknown> }
+  const options = { refuseBodyClientId: false, tokenOutage: false, accessTokenSeconds: 3600, extraClaims: {} as Record<string, unknown> }
   const requests: PracticeProvider['requests'] = []
 
   function idToken(g: Grant): string {
@@ -66,6 +73,7 @@ export async function startPracticeProvider(
   }
 
   function token(body: URLSearchParams, authorization: string | undefined): [number, unknown] {
+    if (options.tokenOutage) return [503, { error: 'temporarily_unavailable' }]
     requests.push({ grantType: body.get('grant_type') ?? '', sentBodyClientId: body.has('client_id') })
     if (authorization !== `Basic ${Buffer.from(`${client.id}:${client.secret}`).toString('base64')}`) return [401, { error: 'invalid_client' }]
     if (options.refuseBodyClientId && body.has('client_id')) return [401, { error: 'invalid_client' }]

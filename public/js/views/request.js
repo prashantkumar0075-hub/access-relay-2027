@@ -1,5 +1,5 @@
 import { get, post } from '../api.js'
-import { field, form, h, notice } from '../dom.js'
+import { endOfDay, field, form, h, localDay, notice } from '../dom.js'
 
 const LEVEL_HINT = { Salesforce: 'For example, Campaign edit permission set', 'Marketo Engage': 'For example, Marketing User role', 'Google Ads': 'For example, Standard access to one account' }
 
@@ -19,9 +19,7 @@ export async function request({ ws, base, me, go }) {
   const option = (value, text = value) => h('option', { value }, text)
   const level = h('input', { name: 'accessLevel', required: true, maxlength: 240, autocomplete: 'off' })
   const levelField = field('Access needed', level, 'The smallest role that does the job.')
-  const today = new Date()
-  const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  const inDays = (n) => ymd(new Date(today.getFullYear(), today.getMonth(), today.getDate() + n))
+  const inDays = (n) => localDay(new Date(), n)
   return h('div', { class: 'narrow' }, title,
     form({
       fields: [
@@ -31,13 +29,11 @@ export async function request({ ws, base, me, go }) {
         levelField,
         field('Reason', h('input', { name: 'reason', required: true, maxlength: 240, autocomplete: 'off' }), 'The work this is for. Both companies can read it.'),
         field('Last day', h('input', { type: 'date', name: 'day', required: true, min: inDays(0), max: inDays(364), value: inDays(30) }), 'From the next day on it shows as overdue on both boards.'),
-        h('label', { class: 'choice' }, h('input', { type: 'checkbox', name: 'high', value: 'yes' }), h('span', null, h('b', null, 'This is high-risk access'), h('br'), 'Admin rights, exports or billing. The client has to sign in again before they can approve it.')),
+        h('label', { class: 'choice' }, h('input', { type: 'checkbox', name: 'high', value: 'yes' }), h('span', null, h('b', null, 'This is high-risk access'), h('br'), 'The client has to sign in again before they can approve it. Admin rights, exports and billing always count as high risk.')),
       ],
       submit: 'Send request',
       send: async ({ day, high, ...rest }, key) => {
-        const [y, m, d] = day.split('-').map(Number)
-        const dueOn = new Date(y, m - 1, d, 23, 59, 59).toISOString()
-        const { id } = await post(`/workspaces/${ws.id}/handovers`, { ...rest, dueOn, risk: high ? 'high' : 'standard' }, key)
+        const { id } = await post(`/workspaces/${ws.id}/handovers`, { ...rest, dueOn: endOfDay(day), risk: high ? 'high' : 'standard' }, key)
         notice('Request sent. It is on your client’s board now.')
         await go(`${base}/handover/${id}`)
       },

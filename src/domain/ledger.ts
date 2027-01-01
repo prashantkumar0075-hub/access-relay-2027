@@ -5,10 +5,14 @@ const GENESIS = 'genesis'
 
 type Unsealed = Omit<LedgerEvent, 'digest'>
 
-/** Field order is fixed here, so the digest never depends on how an object was built. */
-function canonical(handoverId: string, e: Unsealed): string {
-  return JSON.stringify([handoverId, e.seq, e.at, e.side, e.company, e.actor, e.action, e.note, e.prev])
+/** JSON with sorted keys, so the same content always gives the same text. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v,
+  )
 }
+
+const digestOf = (handoverId: string, event: Unsealed) => createHash('sha256').update(canonical({ handoverId, event })).digest('hex')
 
 export function seal(
   handoverId: string,
@@ -16,27 +20,25 @@ export function seal(
   event: Omit<Unsealed, 'seq' | 'prev'>,
 ): LedgerEvent {
   const unsealed = { ...event, seq: (previous?.seq ?? 0) + 1, prev: previous?.digest ?? GENESIS }
-  return { ...unsealed, digest: digest(canonical(handoverId, unsealed)) }
+  return { ...unsealed, digest: digestOf(handoverId, unsealed) }
 }
 
 /** Returns the first broken position, or null when every link holds. */
 export function firstBreak(handoverId: string, events: readonly LedgerEvent[]): number | null {
   let prev = GENESIS
-  for (const [i, e] of events.entries()) {
-    if (e.seq !== i + 1 || e.prev !== prev || e.digest !== digest(canonical(handoverId, e))) return i + 1
-    prev = e.digest
+  for (const [i, { digest, ...event }] of events.entries()) {
+    if (event.seq !== i + 1 || event.prev !== prev || digest !== digestOf(handoverId, event)) return i + 1
+    prev = digest
   }
   return null
 }
 
-function digest(text: string): string {
-  return createHash('sha256').update(text).digest('hex')
-}
-
-export const EVIDENCE_FORMAT = 'access-relay/evidence@1'
+export const EVIDENCE_FORMAT = 'access-relay/evidence@2'
 
 export interface EvidencePack {
   format: typeof EVIDENCE_FORMAT
+  /** True when one of the companies is made-up sample data. */
+  sample: boolean
   issuedAt: string
   handover: Omit<Handover, 'personId' | 'connectionId'>
   events: LedgerEvent[]
@@ -52,27 +54,18 @@ export function publicKeyOf(privatePem: string): string {
   return createPublicKey(createPrivateKey(privatePem)).export({ type: 'spki', format: 'pem' }).toString()
 }
 
-function packBytes(p: Omit<EvidencePack, 'signature'>): Buffer {
-  const h = p.handover
-  return Buffer.from(
-    JSON.stringify([
-      p.format, p.issuedAt, p.publicKey,
-      [h.id, h.agencyId, h.clientId, h.agencyName, h.clientName, h.personName, h.system, h.accessLevel, h.reason, h.risk, h.dueOn, h.status, h.revision, h.grantRef, h.removalRef, h.createdAt],
-      p.events.map((e) => e.digest),
-    ]),
-  )
-}
-
-export function issueEvidence(handover: Handover, events: LedgerEvent[], privatePem: string, now: number): EvidencePack {
-  const { personId: _p, connectionId: _c, ...shown } = handover
+/** The signature covers the whole file, so a field that was added later breaks it too. */
+export function issueEvidence(input: { handover: Handover; events: LedgerEvent[]; sample: boolean; privatePem: string; now: number }): EvidencePack {
+  const { personId: _p, connectionId: _c, ...shown } = input.handover
   const unsigned = {
     format: EVIDENCE_FORMAT,
-    issuedAt: new Date(now).toISOString(),
+    sample: input.sample,
+    issuedAt: new Date(input.now).toISOString(),
     handover: shown,
-    events,
-    publicKey: publicKeyOf(privatePem),
+    events: input.events,
+    publicKey: publicKeyOf(input.privatePem),
   } as const
-  return { ...unsigned, signature: sign(null, packBytes(unsigned), createPrivateKey(privatePem)).toString('base64') }
+  return { ...unsigned, signature: sign(null, Buffer.from(canonical(unsigned)), createPrivateKey(input.privatePem)).toString('base64') }
 }
 
 /** Lists everything wrong with a pack. An empty list means it checks out. */
@@ -88,7 +81,7 @@ export function checkEvidence(pack: EvidencePack, trustedPublicKey?: string): st
   const { signature, ...unsigned } = pack
   let signed = false
   try {
-    signed = verify(null, packBytes(unsigned), createPublicKey(pack.publicKey), Buffer.from(signature, 'base64'))
+    signed = verify(null, Buffer.from(canonical(unsigned)), createPublicKey(pack.publicKey), Buffer.from(signature, 'base64'))
   } catch {
     signed = false
   }

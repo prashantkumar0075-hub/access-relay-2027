@@ -11,15 +11,16 @@ export function identityFrom(claims: UserClaims): Identity {
     throw new AppError(403, 'no_email', 'Your SSOJet sign-in did not include an email address, so we cannot tell who you are.')
   }
   const full = [str(claims.given_name), str(claims.family_name)].filter(Boolean).join(' ')
-  const at = [claims.auth_time, claims.iat].map(Number).find((n) => Number.isFinite(n) && n > 0) ?? 0
+  const at = Number(claims.auth_time)
   return {
     sub: claims.sub,
     email,
-    // SSOJet may leave the claim out. Only an explicit "false" means the address is unproven.
+    // Some company sign-ins carry no such claim. Only an explicit "false" is refused, since an invite also needs its secret link.
     emailVerified: claims.email_verified !== false && claims.email_verified !== 'false',
     name: str(claims.name) ?? (full || email.split('@')[0]!),
     tenantId: str(claims.tenant_id),
     tenantName: str(claims.tenant_name),
-    signedInAt: at,
+    // Without auth_time nobody knows how old the sign-in is, so it counts as old.
+    signedInAt: Number.isFinite(at) ? at : 0,
   }
 }

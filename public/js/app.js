@@ -15,6 +15,7 @@ const top = document.getElementById('top')
 let me = null
 let setup = null
 let drawing = 0
+let shown = ''
 
 const isPath = (path) => path.startsWith('/') && !path.startsWith('//')
 
@@ -27,6 +28,7 @@ async function go(path, { refresh = false, replace = false } = {}) {
 
 async function draw({ keepFocus = false } = {}) {
   const turn = ++drawing
+  shown = location.pathname
   const [, first, second, page = 'board', id] = location.pathname.split('/')
   let view
   let title
@@ -92,7 +94,10 @@ document.addEventListener('click', (e) => {
   e.preventDefault()
   go(link.pathname)
 })
-addEventListener('popstate', () => draw())
+addEventListener('popstate', () => {
+  // Jumping to a part of this page, as the skip link does, must not redraw it and lose what was typed.
+  if (location.pathname !== shown) draw()
+})
 addEventListener('signed-out', () => {
   if (!me) return
   me = null

@@ -28,7 +28,7 @@ export const identity = (name: string, change: Partial<Identity> = {}): Identity
 export async function twoCompanies(store: Store) {
   const join = async (name: string, company: string) => {
     const { user } = await store.signIn(identity(name))
-    const { id } = await store.createWorkspace(user.id, company, null, null)
+    const { id } = await store.createWorkspace(user.id, company, null)
     return store.actor(user.id, id, Date.now() / 1000)
   }
   const tag = randomBytes(3).toString('hex')

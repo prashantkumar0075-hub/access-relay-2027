@@ -26,6 +26,18 @@ const moment = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'shor
 export const date = (iso) => h('time', { datetime: iso }, day.format(new Date(iso)))
 export const dateTime = (iso) => h('time', { datetime: iso }, moment.format(new Date(iso)))
 
+/** A day on this person's own calendar, as a date field wants it. */
+export function localDay(from, plusDays = 0) {
+  const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + plusDays)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** The last second of that day, where this person is. */
+export function endOfDay(day) {
+  const [y, m, d] = day.split('-').map(Number)
+  return new Date(y, m - 1, d, 23, 59, 59).toISOString()
+}
+
 export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 
 let ids = 0

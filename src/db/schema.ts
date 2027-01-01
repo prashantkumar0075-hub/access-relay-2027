@@ -1,5 +1,5 @@
--- Access Relay schema. Every statement can be run again safely.
-
+/** Runs once per version, and can be run again safely. */
+export const SCHEMA = /* sql */ `
 CREATE TABLE IF NOT EXISTS app_user (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   sub text NOT NULL UNIQUE,
@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS membership (
   user_id uuid NOT NULL REFERENCES app_user ON DELETE CASCADE,
   role text NOT NULL CHECK (role IN ('owner','operator','auditor')),
   joined_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, user_id)
+);
+
+-- People an owner removed. They do not come back through their organisation, only by a new invite.
+CREATE TABLE IF NOT EXISTS removed_member (
+  workspace_id uuid NOT NULL REFERENCES workspace ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES app_user ON DELETE CASCADE,
   PRIMARY KEY (workspace_id, user_id)
 );
 
@@ -87,6 +94,7 @@ CREATE TABLE IF NOT EXISTS handover_event (
   side text NOT NULL CHECK (side IN ('agency','client')),
   company text NOT NULL,
   actor text NOT NULL,
+  actor_email text NOT NULL,
   actor_user_id uuid REFERENCES app_user ON DELETE SET NULL,
   action text NOT NULL,
   note text NOT NULL,
@@ -113,14 +121,16 @@ CREATE TABLE IF NOT EXISTS server_key (
 -- Records are only ever added, also for the table's owner.
 CREATE OR REPLACE FUNCTION refuse_event_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_OP = 'UPDATE' AND NEW.actor_user_id IS NULL AND OLD.actor_user_id IS NOT NULL
-     AND NEW.digest = OLD.digest AND NEW.seq = OLD.seq AND NEW.note = OLD.note THEN
-    RETURN NEW; -- a deleted user account leaves the record itself untouched
+  -- A deleted user account clears its link and nothing else.
+  IF TG_OP = 'UPDATE' AND NEW.actor_user_id IS NULL AND to_jsonb(NEW) - 'actor_user_id' = to_jsonb(OLD) - 'actor_user_id' THEN
+    RETURN NEW;
   END IF;
   RAISE EXCEPTION 'handover_event is append-only';
 END $$;
 DROP TRIGGER IF EXISTS handover_event_append_only ON handover_event;
-CREATE TRIGGER handover_event_append_only BEFORE UPDATE ON handover_event FOR EACH ROW EXECUTE FUNCTION refuse_event_change();
+CREATE TRIGGER handover_event_append_only BEFORE UPDATE OR DELETE ON handover_event FOR EACH ROW EXECUTE FUNCTION refuse_event_change();
+DROP TRIGGER IF EXISTS handover_event_keep ON handover_event;
+CREATE TRIGGER handover_event_keep BEFORE TRUNCATE ON handover_event FOR EACH STATEMENT EXECUTE FUNCTION refuse_event_change();
 
 -- Row-level security. Requests made for a workspace run as access_relay_app, which
 -- owns nothing, so a query that forgets its WHERE clause still sees one company only.
@@ -140,10 +150,12 @@ GRANT INSERT, UPDATE ON invite, connection, person, handover TO access_relay_app
 GRANT INSERT ON handover_event TO access_relay_app;
 GRANT UPDATE, DELETE ON membership TO access_relay_app;
 GRANT DELETE ON invite TO access_relay_app;
+GRANT INSERT ON removed_member TO access_relay_app;
 
 ALTER TABLE app_user ENABLE ROW LEVEL SECURITY;
 ALTER TABLE workspace ENABLE ROW LEVEL SECURITY;
 ALTER TABLE membership ENABLE ROW LEVEL SECURITY;
+ALTER TABLE removed_member ENABLE ROW LEVEL SECURITY;
 ALTER TABLE invite ENABLE ROW LEVEL SECURITY;
 ALTER TABLE connection ENABLE ROW LEVEL SECURITY;
 ALTER TABLE person ENABLE ROW LEVEL SECURITY;
@@ -156,6 +168,8 @@ DROP POLICY IF EXISTS own_users ON app_user;
 CREATE POLICY own_users ON app_user TO access_relay_app USING (EXISTS (SELECT 1 FROM membership m WHERE m.user_id = app_user.id));
 DROP POLICY IF EXISTS own_invites ON invite;
 CREATE POLICY own_invites ON invite TO access_relay_app USING (workspace_id = current_workspace());
+DROP POLICY IF EXISTS own_removed ON removed_member;
+CREATE POLICY own_removed ON removed_member TO access_relay_app USING (workspace_id = current_workspace());
 DROP POLICY IF EXISTS own_people ON person;
 CREATE POLICY own_people ON person TO access_relay_app USING (workspace_id = current_workspace());
 DROP POLICY IF EXISTS either_side ON connection;
@@ -167,3 +181,4 @@ DROP POLICY IF EXISTS either_side ON handover;
 CREATE POLICY either_side ON handover TO access_relay_app USING (current_workspace() IN (agency_id, client_id));
 DROP POLICY IF EXISTS either_side ON handover_event;
 CREATE POLICY either_side ON handover_event TO access_relay_app USING (EXISTS (SELECT 1 FROM handover h WHERE h.id = handover_id));
+`

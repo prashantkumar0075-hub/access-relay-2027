@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { after, before, beforeEach, test } from 'node:test'
-import { PRACTICE_DOMAIN, startPracticeProvider, type PracticeProvider } from '../demo/practice-provider.js'
+import { PERSONAS, PRACTICE_DOMAIN, practiceAdmin, startPracticeProvider, type PracticeProvider } from '../demo/practice-provider.js'
 import { newSessionKey, readAuthConfig } from '../src/auth/config.js'
 import { tolerantFetch } from '../src/auth/token-endpoint.js'
 import type { Database } from '../src/db/database.js'
 import { Store } from '../src/db/store.js'
 import { checkEvidence } from '../src/domain/ledger.js'
-import { createApp } from '../src/http/app.js'
+import { createApp, SECURITY_HEADERS } from '../src/http/app.js'
 import { openDatabase } from './helpers.js'
 
 /** The whole app over HTTP, signed in through the real SSOJet SDK against the practice provider. */
@@ -27,16 +28,17 @@ before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
   base = `http://localhost:${(server.address() as { port: number }).port}`
   const secret = newSessionKey()
-  provider = await startPracticeProvider({ id: 'test-app', secret, redirectUri: `${base}/auth/callback` })
+  provider = await startPracticeProvider({ id: 'test-app', secret, redirectUri: `${base}/auth/callback` }, 0, [...PERSONAS, { ...PERSONAS[1]!, id: 'rohan2', email: 'rohan2@brightlane.example' }])
   globalThis.fetch = tolerantFetch(PRACTICE_DOMAIN, provider.fetch(realFetch))
   app.current = createApp({
     store: new Store(db),
     auth: { ready: true, config: { domain: PRACTICE_DOMAIN, clientId: 'test-app', clientSecret: secret, appBaseUrl: base, sessionSecrets: [newSessionKey()] } },
+    isOrganisationAdmin: practiceAdmin,
     log: (line) => void logs.push(line),
   })
 })
 beforeEach(() => {
-  Object.assign(provider.options, { refuseBodyClientId: false, accessTokenSeconds: 3600, extraClaims: {} })
+  Object.assign(provider.options, { refuseBodyClientId: false, tokenOutage: false, accessTokenSeconds: 3600, extraClaims: {} })
   provider.requests.length = 0
 })
 after(async () => {
@@ -157,6 +159,40 @@ test('someone blocked in SSOJet loses access as soon as their token runs out', a
   assert.equal(after.body.error, 'session_over')
 })
 
+test('an SSOJet outage is not mistaken for being signed out', async () => {
+  provider.options.accessTokenSeconds = 30
+  const b = await signedIn('asha')
+  provider.options.tokenOutage = true
+  const during = await b.get('/me')
+  assert.deepEqual([during.status, during.body.error], [503, 'sign_in_unavailable'])
+  provider.options.tokenOutage = false
+  assert.equal((await b.get('/me')).status, 200)
+})
+
+test('a sign-in that does not say when it happened counts as old', async () => {
+  provider.options.extraClaims = { auth_time: undefined }
+  const b = await signedIn('meera')
+  const ws = `/workspaces/${(await b.post('/workspaces', { name: 'Kestrel Foods', sample: 'client' })).body.id}`
+  assert.equal((await b.get(`${ws}/board`)).body.handovers.find((h: any) => h.risk === 'high').needsStepUp, true)
+  const again = new URL((await b.go('/auth/login?prompt=login')).headers.get('location')!)
+  assert.deepEqual([again.searchParams.get('prompt'), again.searchParams.get('max_age')], ['login', '0'])
+})
+
+test('only someone who runs the organisation in SSOJet can link it', async () => {
+  const asha = await signedIn('asha')
+  const rohan = await signedIn('rohan2')
+  const link = async (b: Browser) => {
+    const ws = `/workspaces/${(await b.post('/workspaces', { name: 'Brightlane' })).body.id}`
+    return [ws, await b.post(`${ws}/organisation`, { link: true })] as const
+  }
+  assert.equal((await link(rohan))[1].body.error, 'not_organisation_admin')
+  const [ws, done] = await link(asha)
+  assert.equal(done.status, 200)
+  assert.deepEqual((await asha.get(`${ws}/team`)).body.organisation, { name: 'Brightlane', linked: true, yours: true, canLink: true })
+  assert.equal((await rohan.get('/me')).body.joined, 'Brightlane')
+  assert.equal((await rohan.get(`${ws}/board`)).status, 200)
+})
+
 test('sign-in still works when the token endpoint refuses a doubled client id', async () => {
   provider.options.refuseBodyClientId = true
   const b = await signedIn('asha')
@@ -240,6 +276,12 @@ test('settings that are missing or unsafe are all named, without showing a secre
   assert.ok(!JSON.stringify(bad).includes('hush-hush'))
   const rotated = readAuthConfig({ SSOJET_DOMAIN: 'https://a.auth.ssojet.com/', SSOJET_CLIENT_ID: 'id', SSOJET_CLIENT_SECRET: 's', APP_BASE_URL: 'https://relay.example/', SSOJET_SESSION_ENCRYPTION_KEY: `${'n'.repeat(32)},${'o'.repeat(32)}` })
   assert.ok(rotated.ready && rotated.config.sessionSecrets.length === 2 && rotated.config.domain === 'a.auth.ssojet.com')
+})
+
+test('pages served by the host carry the same headers as pages served by the app', () => {
+  const config = JSON.parse(readFileSync('vercel.json', 'utf8')) as { headers: { headers: { key: string; value: string }[] }[] }
+  const sent = Object.fromEntries(config.headers[0]!.headers.map((h) => [h.key, h.value]))
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) assert.equal(sent[name], value, name)
 })
 
 test('a server without settings says so instead of failing', async () => {

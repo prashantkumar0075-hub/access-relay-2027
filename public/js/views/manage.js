@@ -24,8 +24,8 @@ export async function people({ ws, redraw }) {
             h('span', { class: 'where' }, p.live ? `${plural(p.live, 'live login')} at ${plural(p.clients, 'client')}` : 'No live access'),
             p.left ? h('span', { class: 'quiet' }, 'Has left')
               : may ? button('They are leaving', 'plain', async () => {
-                  const body = p.live ? `This recalls ${plural(p.live, 'live login')} at ${plural(p.clients, 'client')} and withdraws anything still pending. Every client is asked to remove the login.` : 'They have no live access. Anything still pending is withdrawn, and they cannot be given access again.'
-                  if (!(await confirm({ title: `Is ${p.name} leaving?`, body, yes: p.live ? 'Recall everything' : 'Mark as left' }))) return
+                  const body = p.live ? `This recalls ${plural(p.active, 'login')} still in use and withdraws anything pending. Clients keep seeing ${plural(p.live, 'live login')} until they confirm each removal.` : 'They have no live access. Anything still pending is withdrawn, and they cannot be given access again.'
+                  if (!(await confirm({ title: `Is ${p.name} leaving?`, body, yes: p.active ? 'Recall everything' : 'Mark as left' }))) return
                   notice(`${outcome(await post(`/workspaces/${ws.id}/people/${p.id}/left`))}.`)
                   await redraw()
                 }) : null)))
@@ -50,9 +50,10 @@ export async function companies({ ws, redraw }) {
             h('span', { class: 'who' }, h('b', null, c.pending ? 'Waiting for your client' : c.partner), h('span', null, c.pending ? ['Code works until ', date(c.codeExpiresAt)] : `${c.side === 'agency' ? 'Your client' : 'Your agency'}${c.sample ? ', sample data' : ''}`)),
             h('span', { class: 'where' }, c.pending ? '' : c.live ? plural(c.live, 'live login') : 'No live access'),
             c.ended ? h('span', { class: 'quiet' }, 'Ended')
-              : owner && !c.pending ? button('End the work', 'plain', async () => {
-                  if (!(await confirm({ title: `End the work with ${c.partner}?`, body: `This recalls ${plural(c.live, 'live login')} and stops open requests. Finished records stay.`, yes: 'End and recall' }))) return
-                  notice(`${outcome(await post(`/workspaces/${ws.id}/companies/${c.id}/end`, { reason: 'The project is over' }))}.`)
+              : owner && c.pending ? button('Cancel code', 'plain', async () => { await post(`/workspaces/${ws.id}/companies/${c.id}/end`); notice('The code was cancelled.'); await redraw() })
+              : owner ? button('End the work', 'plain', async () => {
+                  if (!(await confirm({ title: `End the work with ${c.partner}?`, body: `This recalls ${plural(c.active, 'login')} still in use and stops open requests. Finished records stay.`, yes: 'End and recall' }))) return
+                  notice(`${outcome(await post(`/workspaces/${ws.id}/companies/${c.id}/end`))}.`)
                   await redraw()
                 }) : null)))
       : h('p', { class: 'quiet' }, 'You are not connected to anyone yet.'),
@@ -70,34 +71,35 @@ export async function companies({ ws, redraw }) {
         }))) : null)
 }
 
-export async function team({ ws, me, redraw, go }) {
-  const { members, invites } = await get(`/workspaces/${ws.id}/team`)
+export async function team({ ws, redraw, go }) {
+  const { members, invites, organisation } = await get(`/workspaces/${ws.id}/team`)
   const owner = ws.role === 'owner'
   const link = h('div', { 'aria-live': 'polite' })
   const roles = (name, chosen) => h('select', { name }, Object.entries(ROLE).map(([value, text]) => h('option', { value, selected: value === chosen }, text)))
   return h('div', null,
     h('h1', { tabindex: -1 }, `Who can use ${ws.name} here`),
-    me.organisation ? h('p', { class: 'lead' }, `People who sign in through ${me.organisation} in SSOJet join by themselves as auditors.`) : null,
     h('ul', { class: 'rows list' }, members.map((m) => {
       const role = roles('role', m.role)
       role.setAttribute('aria-label', `Role for ${m.name}`)
-      role.addEventListener('change', async () => {
-        try {
-          await post(`/workspaces/${ws.id}/members/${m.id}/role`, { role: role.value })
-          notice(`${m.name} is now ${role.value === 'operator' || role.value === 'owner' || role.value === 'auditor' ? `an ${role.value}` : role.value}.`)
-          await (m.you ? go(location.pathname, { refresh: true }) : redraw())
-        } catch (e) { role.value = m.role; notice(e.message) }
+      // Saving is its own step: arrow keys move through the list, and must not change anyone's rights on the way.
+      const save = button('Save role', 'plain', async () => {
+        await post(`/workspaces/${ws.id}/members/${m.id}/role`, { role: role.value })
+        notice(`${m.name} is now an ${role.value}.`)
+        await (m.you ? go(location.pathname, { refresh: true }) : redraw())
       })
+      save.hidden = true
+      role.addEventListener('change', () => (save.hidden = role.value === m.role))
       return h('li', null, h('span', { class: 'who' }, h('b', null, m.name, m.you ? ' (you)' : ''), h('span', null, m.email)),
-        h('span', { class: 'where' }, owner ? role : ROLE[m.role]),
+        h('span', { class: 'where' }, owner ? [role, save] : ROLE[m.role]),
         owner && !m.you ? button('Remove', 'plain', async () => {
-          if (!(await confirm({ title: `Remove ${m.name}?`, body: 'They can no longer open this workspace. What they did stays in the record.', yes: 'Remove' }))) return
+          if (!(await confirm({ title: `Remove ${m.name}?`, body: 'They can no longer open this workspace, and only a new invite lets them back in. What they did stays in the record.', yes: 'Remove' }))) return
           await post(`/workspaces/${ws.id}/members/${m.id}/role`, { role: null })
           notice(`${m.name} was removed.`)
           await redraw()
         }) : null)
     }), invites.map((i) => h('li', null, h('span', { class: 'who' }, h('b', null, i.email), h('span', null, `Invited as ${i.role}`)), h('span', { class: 'where quiet' }, 'Link works until ', date(i.expiresAt)),
       button('Cancel invite', 'plain', async () => { await post(`/workspaces/${ws.id}/invites/${i.id}/cancel`); notice('The invite was cancelled.'); await redraw() })))),
+    organisationPanel({ ws, organisation, owner, redraw }),
     owner ? h('section', { class: 'panel narrow' }, h('h2', null, 'Invite a colleague'),
       form({
         fields: [field('Work email', h('input', { type: 'email', name: 'email', required: true, maxlength: 254, autocomplete: 'off' })), field('Role', roles('role', 'operator'))],
@@ -107,4 +109,18 @@ export async function team({ ws, me, redraw, go }) {
           link.replaceChildren(h('p', { class: 'code small' }, `${location.origin}/join/${token}`), h('p', { class: 'hint' }, `Send this to ${v.email} yourself. Only that address can use it, once, within 7 days.`))
         },
       }), link) : null)
+}
+
+/** Linking an SSOJet organisation, so colleagues do not need an invite. */
+function organisationPanel({ ws, organisation: o, owner, redraw }) {
+  const set = (link, said) => async () => { await post(`/workspaces/${ws.id}/organisation`, { link }); notice(said); await redraw() }
+  if (o.linked) {
+    return h('section', { class: 'panel narrow' }, h('h2', null, o.yours && o.name ? `Linked to ${o.name}` : 'Linked to an SSOJet organisation'),
+      h('p', null, 'People who sign in through it join by themselves as auditors. An owner can give them more.'),
+      owner ? button('Unlink', 'plain', set(false, 'Unlinked. People who already joined stay.')) : null)
+  }
+  if (!owner || !o.canLink) return null
+  return h('section', { class: 'panel narrow' }, h('h2', null, `Let everyone at ${o.name ?? 'your organisation'} join`),
+    h('p', null, 'Colleagues who sign in through your SSOJet organisation then join by themselves as auditors. Only its owners and admins can turn this on.'),
+    button('Link the organisation', 'primary', set(true, 'Linked. Colleagues join when they next sign in.')))
 }

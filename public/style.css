@@ -125,7 +125,10 @@ h1 + .lead, .lead + .quiet, h1 + .quiet { margin-top: .9rem; }
 .list > li { grid-template-columns: minmax(0, 5fr) minmax(0, 5fr) 11rem; }
 .list > li > :last-child:nth-child(3) { justify-self: end; }
 .gone { color: var(--soft); }
-.who, .where, .ends { display: grid; }
+.who, .where, .ends { display: grid; gap: .1rem; }
+.where button { justify-self: start; margin-top: .5rem; }
+.panel + .panel { margin-top: 1.5rem; }
+.columns .panel + .panel { margin-top: 0; }
 .who > span { color: var(--soft); font-size: .94rem; }
 .ends { font-size: .94rem; justify-items: start; gap: .2rem; }
 .tag { background: var(--ink); color: #fff; font-size: .82rem; font-weight: 600; padding: .1rem .5rem; border-radius: 4px; }

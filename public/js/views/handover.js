@@ -1,5 +1,5 @@
 import { get, post } from '../api.js'
-import { confirm, date, dateTime, field, form, h, notice } from '../dom.js'
+import { confirm, date, dateTime, endOfDay, field, form, h, localDay, notice } from '../dom.js'
 import { track } from '../track.js'
 import { ACTION, standing } from '../words.js'
 import { loginUrl } from './welcome.js'
@@ -28,7 +28,12 @@ export async function handover({ ws, base, id, redraw }) {
 const fact = (name, value) => [h('dt', null, name), h('dd', null, value)]
 
 function event(e) {
-  return h('li', { class: e.side }, h('p', null, h('b', null, e.actor), ` from ${e.company} ${ACTION[e.action].done}.`), h('p', { class: 'note' }, e.note), h('p', { class: 'quiet' }, dateTime(e.at)))
+  return h('li', { class: e.side }, h('p', null, h('b', { title: e.actorEmail }, e.actor), ` from ${e.company} ${ACTION[e.action].done}.`), h('p', { class: 'note' }, e.note), h('p', { class: 'quiet' }, dateTime(e.at)))
+}
+
+function dayInput(dueOn) {
+  const from = new Date(Math.max(Date.now(), Date.parse(dueOn)))
+  return h('input', { type: 'date', name: 'day', required: true, min: localDay(from, 1), max: localDay(new Date(), 364), value: localDay(from, 14) })
 }
 
 /** The steps this person can take now. One is open, and the rest are a choice away. */
@@ -41,14 +46,14 @@ function next({ x, url, redraw }) {
     )
   }
   if (!x.actions.length) return parts
-  if (x.needsStepUp && x.actions.includes('approve')) {
+  if (x.needsStepUp && ['approve', 'extend'].some((a) => x.actions.includes(a))) {
     parts.push(
       h('section', { class: 'panel' }, h('h2', null, 'Confirm it is you'),
-        h('p', null, 'This is high-risk access, and you signed in more than 15 minutes ago. Sign in again with SSOJet to approve it.'),
+        h('p', null, 'This is high-risk access, and you signed in more than 15 minutes ago. Sign in again with SSOJet to approve it or give more time.'),
         h('a', { class: 'button primary', href: loginUrl({ again: true }) }, 'Sign in again')),
     )
   }
-  const open = x.actions.filter((a) => !(a === 'approve' && x.needsStepUp))
+  const open = x.actions.filter((a) => !((a === 'approve' || a === 'extend') && x.needsStepUp))
   const choice = h('div', { class: 'chosen' })
   const choose = (action) => {
     for (const b of tabs.children) b.setAttribute('aria-pressed', String(b.dataset.action === action))
@@ -56,14 +61,14 @@ function next({ x, url, redraw }) {
     choice.replaceChildren(
       form({
         kind: words.kind,
-        fields: field(words.note, h('input', { name: 'note', required: true, maxlength: 240, autocomplete: 'off' }), 'Both companies can read this. Never put a password here.'),
+        fields: [action === 'extend' ? field('New last day', dayInput(x.dueOn)) : null, field(words.note, h('input', { name: 'note', required: true, maxlength: 240, autocomplete: 'off' }), 'Both companies can read this. Never put a password here.')],
         submit: words.button,
-        send: async ({ note }, key) => {
+        send: async ({ note, day }, key) => {
           if (action === 'recall' && !(await confirm({ title: `Recall ${x.personName}’s access?`, body: `${x.agencyName} will be asked to hand back ${x.system} now.`, yes: 'Recall access' }))) return
           try {
-            await post(`${url}/steps`, { action, note, revision: x.revision }, key)
+            await post(`${url}/steps`, { action, note, revision: x.revision, ...(day ? { dueOn: endOfDay(day) } : {}) }, key)
           } catch (e) {
-            if (e.code === 'stale' || e.code === 'wrong_step') { notice(e.message); return redraw() }
+            if (e.code === 'stale' || e.code === 'wrong_step' || e.code === 'step_up') { notice(e.message); return redraw() }
             throw e
           }
           notice(`${words.said}.`)
