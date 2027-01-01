@@ -1,6 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "express",
+  "github": {
+    "silent": true
+  },
   "regions": [
     "sin1"
   ],

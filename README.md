@@ -8,6 +8,8 @@ Access Relay puts both companies on one record. Access is passed like a baton: t
 
 ![The client's board: who can log in right now, and what should have ended](docs/screens/board.png)
 
+**[Open the live app](https://access-relay-gamma.vercel.app)**, sign in with any email address, and keep **Start with sample data** ticked.
+
 ## Try it in one minute, without any account
 
 You need [Node.js](https://nodejs.org) 22.9 or newer.
@@ -58,7 +60,7 @@ Sign-in is the official [`@ssojet/express`](https://www.npmjs.com/package/@ssoje
 | Going straight to your company's sign-in | The work email is passed as `login_hint`, and `connection` and `organization` links work too. | [`welcome.js`](public/js/views/welcome.js) |
 | Joining by company | An owner links the workspace to their SSOJet organisation. Colleagues who then sign in through it (`tenant_id` claim) join by themselves, with the least access. | [`src/db/store.ts`](src/db/store.ts) |
 | Who may link an organisation | Asked from SSOJet's Management API with `isTenantAdmin`, not read from the token, so an intern cannot claim the whole company. | [`src/auth/organisation.ts`](src/auth/organisation.ts) |
-| A fresh sign-in for high-risk approvals | After 15 minutes the client has to sign in again (`prompt=login` with `max_age=0`). The server checks `auth_time`, and a token without it counts as old. | [`src/domain/handover.ts`](src/domain/handover.ts) |
+| A fresh sign-in for high-risk approvals | The client signs in once more (`prompt=login`), which counts for 15 minutes. SSOJet's token has no `auth_time`, so the server ties its own request to the token through the nonce, and believes `auth_time` first if it ever appears. | [`src/auth/fresh.ts`](src/auth/fresh.ts) |
 | Blocked users lose access | Every API call goes through `getAccessToken`. Someone blocked in SSOJet fails the next renewal and is signed out here. An SSOJet outage is told apart from that and signs nobody out. | [`src/http/app.ts`](src/http/app.ts) |
 | Sign-out | `POST` only, so another site cannot sign you out with a link. | [`src/http/app.ts`](src/http/app.ts) |
 | Key rotation | The server makes its own session key. You can set your own instead, and several can be active, so changing one signs nobody out. | [`src/auth/config.ts`](src/auth/config.ts) |

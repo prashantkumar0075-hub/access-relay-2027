@@ -4,7 +4,7 @@ import { track } from '../track.js'
 import { ACTION, standing } from '../words.js'
 import { loginUrl } from './welcome.js'
 
-export async function handover({ ws, base, id, redraw }) {
+export async function handover({ ws, me, base, id, redraw }) {
   const url = `/workspaces/${ws.id}/handovers/${id}`
   const { handover: x, events } = await get(url)
   const names = { agency: `${x.agencyName}, the agency`, client: `${x.clientName}, the client` }
@@ -15,7 +15,7 @@ export async function handover({ ws, base, id, redraw }) {
     h('p', { class: x.overdue ? 'alert' : 'lead' }, standing(x)),
     track(x, { labels: true, names }),
     h('div', { class: 'handover' },
-      h('div', { class: 'steps' }, next({ x, url, redraw })),
+      h('div', { class: 'steps' }, next({ x, me, url, redraw })),
       h('section', { class: 'record' }, h('h2', null, 'What happened'), h('ol', null, events.map(event)),
         h('p', null, h('a', { href: `/api${url}/evidence`, download: '' }, 'Download as a signed file')),
         h('p', { class: 'hint' }, `The file shows if any line is changed later. It proves what was recorded here, not what happened inside ${x.system}.`)),
@@ -37,7 +37,9 @@ function dayInput(dueOn) {
 }
 
 /** The steps this person can take now. One is open, and the rest are a choice away. */
-function next({ x, url, redraw }) {
+const FORWARD = ['approve', 'grant', 'return']
+
+function next({ x, me, url, redraw }) {
   const parts = []
   if (x.samplePartner && x.holder && x.holder !== x.side) {
     parts.push(
@@ -49,11 +51,12 @@ function next({ x, url, redraw }) {
   if (x.needsStepUp && ['approve', 'extend'].some((a) => x.actions.includes(a))) {
     parts.push(
       h('section', { class: 'panel' }, h('h2', null, 'Confirm it is you'),
-        h('p', null, 'This is high-risk access, and you signed in more than 15 minutes ago. Sign in again with SSOJet to approve it or give more time.'),
-        h('a', { class: 'button primary', href: loginUrl({ again: true }) }, 'Sign in again')),
+        h('p', null, 'This is high-risk access. To approve it or give more time, sign in once more with SSOJet. That then counts for 15 minutes.'),
+        h('a', { class: 'button primary', href: loginUrl({ email: me.user.email, again: true }) }, 'Sign in again')),
     )
   }
-  const open = x.actions.filter((a) => !((a === 'approve' || a === 'extend') && x.needsStepUp))
+  // The step that moves the handover on comes first, so nobody declines by pressing the button they are given.
+  const open = x.actions.filter((a) => !((a === 'approve' || a === 'extend') && x.needsStepUp)).sort((a, b) => FORWARD.includes(b) - FORWARD.includes(a))
   const choice = h('div', { class: 'chosen' })
   const choose = (action) => {
     for (const b of tabs.children) b.setAttribute('aria-pressed', String(b.dataset.action === action))

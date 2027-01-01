@@ -13,12 +13,12 @@ type Step = Exclude<Action, 'request'>
 const STEPS = Object.keys(RULES) as Step[]
 
 /** Everything under /api. By now the request has a verified, still valid SSOJet sign-in. */
-export function api(store: Store, isOrganisationAdmin: OrganisationAdminCheck | null): Router {
+export function api(store: Store, isOrganisationAdmin: OrganisationAdminCheck | null, askedAfresh: (req: Request) => boolean): Router {
   const router = Router()
   const writes = new RateLimit(120, 60_000)
   const guesses = new RateLimit(10, 10 * 60_000)
 
-  const identity = (req: Request) => identityFrom(req.ssojet.user!)
+  const identity = (req: Request) => identityFrom(req.ssojet.user!, askedAfresh(req))
 
   async function user(req: Request): Promise<User> {
     const who = identity(req)
