@@ -1,20 +1,100 @@
 # Access Relay
-An evidence-first B2B handover review workspace for marketing operations and client agencies. Salesforce and Marketo roles are tracked as anonymous work requests, not connected or changed. The coordinator requests, an independent reviewer decides, a separate closer records human-confirmed ticket evidence. Every record is tenant-scoped, versioned, expiring and hash-linked. No external credential vault, secret inputs or production data.
-## Run
-Node 22+. Install `npm ci`, create your SSOJet app and use its official Express SDK. Copy .env.example to .env, fill config privately, register exactly APP_BASE_URL/auth/callback. Add a local private/members.json whose keys are verified SSOJet ID-token subject IDs from your authorized test tenant, values {"tenant":"your-workspace","role":"coordinator"} (or reviewer/closer). Do not commit IDs, secrets or ledger. A guest without a mapping is denied. Set separate test accounts for each role. Start via `node --env-file=.env server.mjs`; hosted demonstrations must use HTTPS and dedicated private PostgreSQL storage. The service refuses to start without actual SSOJet config. It has no mock-auth bypass.
-Run `npm test` for the independent domain and security contract. Local file-backed mode is single-process; hosted PostgreSQL mode serializes changes with a transaction and row lock. The audit chain detects accidental edits but is not a cryptographically independent immutable log; administrators must protect storage. No claim of live hosted auth until actual setup and verified login. See docs/benchmark.md for previous winners and scoring.
 
-The HTTP contract test runs the real SSOJet SDK middleware with encrypted, synthetic test sessions (not an actual IdP login) and exercises unauthenticated access, mapped roles, tenant isolation, CSRF, stale writes, evidence closure and persisted audit records. The public case view omits raw subject identifiers.
+**The project ended. Who can still log in?**
 
-### Judge-facing release evidence (local candidate, Jan 1 2027 IST)
-The local independent Playwright Chromium workflow exercised a 1440px desktop and 390px mobile viewport using official SDK-sealed **synthetic** sessions. Anonymous access was denied, coordinator created one request, independent reviewer approved it, closer recorded closure evidence, the three-event trail displayed and another tenant saw no records. An expired session during a write clears prior metrics, records and controls; no stale protected data remains visible. Zero horizontal overflow or page errors in the checked scenarios. This is not a live identity-provider sign-in, public deployment, official entry or organizer score. Browser command: run `node qa/browser.mjs` with Playwright and its Chromium available; optional PLAYWRIGHT_MODULE/CHROMIUM_PATH/QA_OUTPUT set the local environment paths. Actual IdP account sign-in, approved hosting and required official submission/community evidence remain pending. The original source is now published in the new public repository.
+Agencies, consultants and contractors need to get into their clients' systems: Salesforce, Marketo, ad accounts. Getting in is easy to ask for. Getting out again is nobody's job. The agency knows who left. The client knows what it switched on. Neither sees both, so logins stay open for months.
 
-## Judge verification roadmap
+Access Relay puts both companies on one record. Access is passed like a baton: the agency asks, the client approves and switches it on, the agency hands it back, and only the client can confirm that the login is really gone. Until then it stays on both boards.
 
-Start with the [competitive benchmark and rubric](docs/benchmark.md) and [95-second judge replay](docs/judge-demo.md). The repository CI (`.github/workflows/qa.yml`) installs pinned JavaScript dependencies, executes the contract suite, checks syntax and refuses tracked private runtime materials. The real login, public deployment, native organizer receipt and genuine repository-star threshold are separate evidence gates; a local green test suite is not a completed submission.
+![The client's board: who can log in right now, and what should have ended](docs/screens/board.png)
 
-## Free hosted demo configuration
+## Try it in one minute, without any account
 
-Use a free Node demonstration service (Render or equivalent) and a separately provisioned private PostgreSQL database with a sufficiently long free retention window. Render free disk is ephemeral; hosted mode refuses to start without durable storage. A dedicated Neon free PostgreSQL project is a candidate, not a live deployment or a production SLA. No real company or customer records should enter the demo. Configure only verified, participant-authorized SSOJet test identities via secret ACCESS_RELAY_MEMBERS_JSON. Set NODE_ENV=production, APP_BASE_URL to the exact HTTPS origin, and ACCESS_RELAY_DATABASE_URL with certificate-verifying sslmode=verify-full. Configure the identical SSOJet callback and logout origins. Do not commit actual configuration or credentials.
+You need [Node.js](https://nodejs.org) 22.9 or newer.
 
-The storage tests use embedded PostgreSQL for exact SQL, restart and rollback. The CI network service verifies real PostgreSQL competing transactions; a skipped network test is not a pass.
+```sh
+git clone https://github.com/prashantkumar0075-hub/access-relay-2027.git
+cd access-relay-2027
+npm install
+npm run demo
+```
+
+Open http://localhost:3000, sign in as anyone on the list, and keep **Start with sample data** ticked. You get a made-up partner company, five handovers, and a button that plays the partner's turn, so you can walk through every step alone.
+
+`npm run demo` swaps SSOJet for a small practice sign-in on your own computer, and a yellow bar says so. Everything else is the real app, including the SSOJet SDK.
+
+## Run it with SSOJet
+
+**1.** Create a project in the [SSOJet portal](https://portal.ssojet.com), then an application of the type **Traditional Web**.
+
+**2.** In the application, add `http://localhost:3000/auth/callback` as an allowed callback URL. Copy its domain, client ID and client secret.
+
+**3.** Fill in the settings:
+
+```sh
+cp .env.example .env
+npm run new-key     # prints a value for SSOJET_SESSION_ENCRYPTION_KEY
+```
+
+**4.** Start it with `npm start` and open http://localhost:3000. If a setting is missing or unsafe, the page names it.
+
+The data is kept in `./data` by a built-in Postgres, so there is no database to install. A hosted copy uses a real one: set `DATABASE_URL` and run the [Dockerfile](Dockerfile), or `npm run build` and then `node dist/src/server.js`.
+
+## Try both sides with two people
+
+1. Sign in and create a company without sample data. Under **Companies**, make a code.
+2. In a private window, sign in with another address, create the client company, and enter the code.
+3. As the agency, add a person, then **Ask for access**. It appears on the client's board.
+4. Approve it as the client and mark it as switched on.
+5. As the agency, open **People** and press **They are leaving**. The login is recalled at every client at once.
+6. As the client, confirm the removal and download the signed file.
+
+## How SSOJet is used
+
+Sign-in is the official [`@ssojet/express`](https://www.npmjs.com/package/@ssojet/express) SDK. Access Relay adds no passwords of its own.
+
+| What | How | Where |
+| --- | --- | --- |
+| Sign-in | SSOJet's hosted page, authorization code with PKCE. The app reads only verified ID-token claims. | [`src/http/app.ts`](src/http/app.ts) |
+| Going straight to your company's sign-in | The work email is passed as `login_hint`, and `connection` and `organization` links work too. | [`welcome.js`](public/js/views/welcome.js) |
+| Company membership | The `tenant_id` and `tenant_name` claims tie a workspace to an SSOJet organisation. Colleagues who arrive through it join by themselves, with the least access. | [`src/db/store.ts`](src/db/store.ts) |
+| A fresh sign-in for high-risk approvals | After 15 minutes the client has to sign in again (`prompt=login`), checked on the server against `auth_time`. | [`src/domain/handover.ts`](src/domain/handover.ts) |
+| Blocked users lose access | Every API call goes through `getAccessToken`. Someone blocked in SSOJet fails the next renewal and is signed out here. | [`src/http/app.ts`](src/http/app.ts) |
+| Sign-out | `POST` only, so another site cannot sign you out with a link. | [`src/http/app.ts`](src/http/app.ts) |
+| Key rotation | Several session keys can be active, so changing one signs nobody out. | [`src/auth/config.ts`](src/auth/config.ts) |
+| Invites | A colleague needs both the link and the exact address SSOJet verified. | [`src/db/store.ts`](src/db/store.ts) |
+
+To get the organisation claims, add `tenant_id` and `tenant_name` to the application's ID-token template in SSOJet. Without them everything still works, and colleagues join by invite.
+
+## What keeps it honest
+
+- **Two companies, two people.** Someone who belongs to both cannot act for both sides of one handover.
+- **The lifecycle is a table.** [`handover.ts`](src/domain/handover.ts) lists every step, who may take it and from where. Nothing else can happen.
+- **Companies are kept apart twice.** Each query names the company, and Postgres row-level security enforces it again. A test reads every table without a filter and finds only its own rows.
+- **The record is append-only.** Each line seals the one before it, and a database trigger refuses edits. `npm run verify-evidence -- file.json` checks a downloaded file with no network.
+- **Retries are safe.** A double click or a lost connection acts once. Two people pressing at the same moment get one result and one clear message.
+- **No credentials, ever.** The app does not store logins to client systems, and refuses notes that look like a pasted password.
+
+More in [docs/architecture.md](docs/architecture.md).
+
+## Tests
+
+```sh
+npm test
+```
+
+They cover the lifecycle, the record, tenant isolation, races, and full sign-in journeys over HTTP through the real SSOJet SDK. CI runs them on the built-in database and on Postgres 16 with an ordinary, non-superuser role.
+
+## Limits
+
+- Access Relay records handovers. It does not log in to Salesforce or Marketo, so the client still removes the user there and then confirms it.
+- The signed file proves what was recorded here and that nothing was changed since. It cannot prove what happened inside another system.
+- Invites are links you send yourself. The app sends no email.
+- How quickly a block in SSOJet reaches the app depends on the lifetime of the access token.
+- Rate limits are kept in memory, so each server counts for itself.
+
+## Built with
+
+Node.js, TypeScript, Express, Postgres (or [PGlite](https://pglite.dev) on your own computer) and plain browser JavaScript with no framework. The typeface is [Schibsted Grotesk](public/fonts/OFL.txt). Built with help from AI coding assistants for the SSOJet Hackathon in India 2027.
+
+[MIT](LICENSE)

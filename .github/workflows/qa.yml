@@ -1,4 +1,4 @@
-name: Access Relay QA
+name: QA
 on:
   push:
     branches: [main]
@@ -6,35 +6,34 @@ on:
 permissions:
   contents: read
 jobs:
-  contract:
+  built-in-database:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --audit-level=high
+
+  postgres:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     services:
       postgres:
         image: postgres:16
-        env:
-          POSTGRES_USER: relay_qa
-          POSTGRES_PASSWORD: synthetic-ci-only
-          POSTGRES_DB: relay_qa
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U relay_qa" --health-interval 5s
-          --health-timeout 5s --health-retries 10
+        env: { POSTGRES_PASSWORD: ci-only }
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      RELAY_QA_DATABASE_URL: postgresql://relay_qa:synthetic-ci-only@localhost:5432/relay_qa
+      # An ordinary owner, not a superuser, since a superuser would skip row-level security.
+      TEST_DATABASE_URL: postgresql://relay:ci-only@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
+        with: { node-version: 22, cache: npm }
+      - run: psql postgresql://postgres:ci-only@localhost:5432/postgres -c "CREATE ROLE relay LOGIN CREATEDB CREATEROLE PASSWORD 'ci-only'"
       - run: npm ci --ignore-scripts
       - run: npm test
-      - name: Check public client syntax
-        run: node --check public/app.mjs && node --check server.mjs && node --check core.mjs && node --check storage.mjs
-      - name: Fail if private runtime material is tracked
-        run: |
-          if git ls-files | grep -E '(^|/)(private/|node_modules/|\.env($|\.))' | grep -vE '(^|/)\.env\.example$'; then
-            echo 'Private files must not be tracked'; exit 1;
-          fi

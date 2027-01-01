@@ -1,0 +1,81 @@
+import { get, post } from '../api.js'
+import { confirm, date, dateTime, field, form, h, notice } from '../dom.js'
+import { track } from '../track.js'
+import { ACTION, standing } from '../words.js'
+import { loginUrl } from './welcome.js'
+
+export async function handover({ ws, base, id, redraw }) {
+  const url = `/workspaces/${ws.id}/handovers/${id}`
+  const { handover: x, events } = await get(url)
+  const names = { agency: `${x.agencyName}, the agency`, client: `${x.clientName}, the client` }
+
+  return h('div', { class: 'detail' },
+    h('p', null, h('a', { href: `${base}/board` }, 'Back to the board')),
+    h('h1', { tabindex: -1 }, `${x.personName} in ${x.system}`),
+    h('p', { class: x.overdue ? 'alert' : 'lead' }, standing(x)),
+    track(x, { labels: true, names }),
+    h('div', { class: 'handover' },
+      h('div', { class: 'steps' }, next({ x, url, redraw })),
+      h('section', { class: 'record' }, h('h2', null, 'What happened'), h('ol', null, events.map(event)),
+        h('p', null, h('a', { href: `/api${url}/evidence`, download: '' }, 'Download as a signed file')),
+        h('p', { class: 'hint' }, `The file shows if any line is changed later. It proves what was recorded here, not what happened inside ${x.system}.`)),
+      h('dl', null,
+        fact('Access', x.accessLevel), fact('Reason', x.reason), fact('Agency', x.agencyName), fact('Client', x.clientName),
+        fact('Ends', date(x.dueOn)), fact('Risk', x.risk === 'high' ? 'High, approval needs a fresh sign-in' : 'Standard'),
+        x.grantRef ? fact('Switched on', x.grantRef) : null, x.removalRef ? fact('Removed', x.removalRef) : null)))
+}
+
+const fact = (name, value) => [h('dt', null, name), h('dd', null, value)]
+
+function event(e) {
+  return h('li', { class: e.side }, h('p', null, h('b', null, e.actor), ` from ${e.company} ${ACTION[e.action].done}.`), h('p', { class: 'note' }, e.note), h('p', { class: 'quiet' }, dateTime(e.at)))
+}
+
+/** The steps this person can take now. One is open, and the rest are a choice away. */
+function next({ x, url, redraw }) {
+  const parts = []
+  if (x.samplePartner && x.holder && x.holder !== x.side) {
+    parts.push(
+      h('section', { class: 'panel sample' }, h('h2', null, `${x.partner} is sample data`), h('p', null, 'Nobody works there, so you can play their turn and carry on.'),
+        form({ fields: [], kind: 'plain', submit: `Play ${x.partner}’s turn`, send: async (_v, key) => { await post(`${url}/sample-turn`, {}, key); notice(`${x.partner} took its turn.`); await redraw() } })),
+    )
+  }
+  if (!x.actions.length) return parts
+  if (x.needsStepUp && x.actions.includes('approve')) {
+    parts.push(
+      h('section', { class: 'panel' }, h('h2', null, 'Confirm it is you'),
+        h('p', null, 'This is high-risk access, and you signed in more than 15 minutes ago. Sign in again with SSOJet to approve it.'),
+        h('a', { class: 'button primary', href: loginUrl({ again: true }) }, 'Sign in again')),
+    )
+  }
+  const open = x.actions.filter((a) => !(a === 'approve' && x.needsStepUp))
+  const choice = h('div', { class: 'chosen' })
+  const choose = (action) => {
+    for (const b of tabs.children) b.setAttribute('aria-pressed', String(b.dataset.action === action))
+    const words = ACTION[action]
+    choice.replaceChildren(
+      form({
+        kind: words.kind,
+        fields: field(words.note, h('input', { name: 'note', required: true, maxlength: 240, autocomplete: 'off' }), 'Both companies can read this. Never put a password here.'),
+        submit: words.button,
+        send: async ({ note }, key) => {
+          if (action === 'recall' && !(await confirm({ title: `Recall ${x.personName}’s access?`, body: `${x.agencyName} will be asked to hand back ${x.system} now.`, yes: 'Recall access' }))) return
+          try {
+            await post(`${url}/steps`, { action, note, revision: x.revision }, key)
+          } catch (e) {
+            if (e.code === 'stale' || e.code === 'wrong_step') { notice(e.message); return redraw() }
+            throw e
+          }
+          notice(`${words.said}.`)
+          await redraw()
+        },
+      }),
+    )
+  }
+  const tabs = h('div', { class: 'picker', role: 'group', 'aria-label': 'Choose a step' }, open.map((a) => h('button', { type: 'button', 'data-action': a, onclick: () => { choose(a); choice.querySelector('input').focus() } }, ACTION[a].button)))
+  if (open.length) {
+    parts.push(h('section', { class: 'panel' }, h('h2', null, x.holder === x.side ? 'Your turn' : 'You can also'), open.length > 1 ? tabs : null, choice))
+    choose(open[0])
+  }
+  return parts
+}
