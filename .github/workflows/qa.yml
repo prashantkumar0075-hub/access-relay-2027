@@ -8,7 +8,21 @@ permissions:
 jobs:
   contract:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: relay_qa
+          POSTGRES_PASSWORD: synthetic-ci-only
+          POSTGRES_DB: relay_qa
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U relay_qa" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    env:
+      RELAY_QA_DATABASE_URL: postgresql://relay_qa:synthetic-ci-only@localhost:5432/relay_qa
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,7 +32,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm test
       - name: Check public client syntax
-        run: node --check public/app.mjs && node --check server.mjs && node --check core.mjs
+        run: node --check public/app.mjs && node --check server.mjs && node --check core.mjs && node --check storage.mjs
       - name: Fail if private runtime material is tracked
         run: |
           if git ls-files | grep -E '(^|/)(private/|node_modules/|\.env($|\.))' | grep -vE '(^|/)\.env\.example$'; then
