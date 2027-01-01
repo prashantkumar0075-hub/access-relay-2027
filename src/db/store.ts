@@ -407,9 +407,14 @@ export class Store {
   }
 
   signingKey(): Promise<string> {
+    return this.serverKey('evidence', newSigningKey)
+  }
+
+  /** A key that this server makes once and keeps, shared by every copy of it. */
+  serverKey(name: 'evidence' | 'session', make: () => string): Promise<string> {
     return this.db.transaction('system', async (q) => {
-      await q(`INSERT INTO server_key (name, value) VALUES ('evidence', $1) ON CONFLICT DO NOTHING`, [newSigningKey()])
-      return first(await q<{ value: string }>(`SELECT value FROM server_key WHERE name = 'evidence'`)).value
+      await q(`INSERT INTO server_key (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [name, make()])
+      return first(await q<{ value: string }>(`SELECT value FROM server_key WHERE name = $1`, [name])).value
     })
   }
 

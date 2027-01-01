@@ -33,7 +33,6 @@ Open http://localhost:3000, sign in as anyone on the list, and keep **Start with
 
 ```sh
 cp .env.example .env
-npm run new-key     # prints a value for SSOJET_SESSION_ENCRYPTION_KEY
 ```
 
 **4.** Start it with `npm start` and open http://localhost:3000. If a setting is missing or unsafe, the page names it.
@@ -62,7 +61,7 @@ Sign-in is the official [`@ssojet/express`](https://www.npmjs.com/package/@ssoje
 | A fresh sign-in for high-risk approvals | After 15 minutes the client has to sign in again (`prompt=login` with `max_age=0`). The server checks `auth_time`, and a token without it counts as old. | [`src/domain/handover.ts`](src/domain/handover.ts) |
 | Blocked users lose access | Every API call goes through `getAccessToken`. Someone blocked in SSOJet fails the next renewal and is signed out here. An SSOJet outage is told apart from that and signs nobody out. | [`src/http/app.ts`](src/http/app.ts) |
 | Sign-out | `POST` only, so another site cannot sign you out with a link. | [`src/http/app.ts`](src/http/app.ts) |
-| Key rotation | Several session keys can be active, so changing one signs nobody out. | [`src/auth/config.ts`](src/auth/config.ts) |
+| Key rotation | The server makes its own session key. You can set your own instead, and several can be active, so changing one signs nobody out. | [`src/auth/config.ts`](src/auth/config.ts) |
 | Invites | A colleague needs the secret link and has to sign in with the invited address. An address that SSOJet marks as unverified is refused. | [`src/db/store.ts`](src/db/store.ts) |
 
 Joining by company is optional. It needs `tenant_id` and `tenant_name` in the application's ID-token template, and a machine-to-machine application for the two `SSOJET_MANAGEMENT_` settings. Without them, colleagues join by invite.

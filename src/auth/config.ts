@@ -5,7 +5,7 @@ export interface AuthConfig {
   clientId: string
   clientSecret: string
   appBaseUrl: string
-  /** The first key seals new sessions. The others still open old ones, so keys can be rotated. */
+  /** The first key seals new sessions. The others still open old ones, so keys can be rotated. Empty: the server keeps its own. */
   sessionSecrets: string[]
 }
 
@@ -23,7 +23,7 @@ export function readAuthConfig(env: NodeJS.ProcessEnv): AuthSetup {
   const clientId = need('SSOJET_CLIENT_ID')
   const clientSecret = need('SSOJET_CLIENT_SECRET')
   const appBaseUrl = need('APP_BASE_URL').replace(/\/+$/, '')
-  const sessionSecrets = need('SSOJET_SESSION_ENCRYPTION_KEY').split(',').map((k) => k.trim()).filter(Boolean)
+  const sessionSecrets = (env.SSOJET_SESSION_ENCRYPTION_KEY ?? '').split(',').map((k) => k.trim()).filter(Boolean)
 
   if (domain && !/^[a-z0-9.-]+\.[a-z]+$/i.test(domain)) problems.push('SSOJET_DOMAIN must be a host name, such as your-project.auth.ssojet.com.')
   if (appBaseUrl) {
