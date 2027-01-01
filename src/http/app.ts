@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { CallbackError, getAccessToken, requiresAuth, ssojet } from '@ssojet/express'
 import express, { type ErrorRequestHandler, type Express, type Request, type RequestHandler } from 'express'
 import type { AuthSetup } from '../auth/config.js'
+import { askedForFreshSignIn, noteFreshSignIn } from '../auth/fresh.js'
 import type { OrganisationAdminCheck } from '../auth/organisation.js'
 import type { Store } from '../db/store.js'
 import { AppError } from '../domain/errors.js'
@@ -41,18 +42,19 @@ export function createApp({ store, auth, isOrganisationAdmin = null, practice = 
   app.get('/evidence-key', async (_req, res) => void res.type('text/plain').send(publicKeyOf(await store.signingKey())))
 
   if (auth.ready) {
-    app.use(friendlyCallback)
+    const { sessionSecrets, appBaseUrl } = auth.config
+    app.use(friendlyCallback, noteFreshSignIn(sessionSecrets, appBaseUrl.startsWith('https:')))
     app.use(
       ssojet({
         ...auth.config,
-        // A fresh sign-in has to prove its age: with max_age, OpenID Connect requires auth_time in the token.
+        // A server that follows OpenID Connect then adds auth_time. SSOJet does not, which is what fresh.ts is for.
         authorizationParams: (req) => (req.query.prompt === 'login' ? { max_age: '0' } : undefined),
         // Signing out changes something, so another site must not be able to trigger it with a link.
         logout: { allowGet: false },
         onError: (e) => log(`Sign-in failed: ${e instanceof CallbackError ? e.code : 'error'} ${describe(e)}`),
       }),
     )
-    app.use('/api', requiresAuth(), noStore, sameOrigin(auth.config.appBaseUrl), stillSignedIn, express.json({ limit: '16kb' }), api(store, isOrganisationAdmin))
+    app.use('/api', requiresAuth(), noStore, sameOrigin(appBaseUrl), stillSignedIn, express.json({ limit: '16kb' }), api(store, isOrganisationAdmin, (req) => askedForFreshSignIn(req, sessionSecrets)))
   } else {
     app.use(['/api', '/auth'], (_req, _res, next) => next(new AppError(503, 'not_configured', 'Sign-in is not set up on this server yet.')))
   }

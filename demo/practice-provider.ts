@@ -31,7 +31,7 @@ export const PERSONAS: Persona[] = [
   { id: 'vikram', name: 'Vikram Shah', email: 'vikram@kestrelfoods.example', about: 'Internal auditor at the client, Kestrel Foods', claims: KESTREL },
 ]
 
-interface Grant { persona: Persona; nonce: string; challenge: string; redirectUri: string; authTime: number }
+interface Grant { persona: Persona; nonce: string; challenge: string; redirectUri: string }
 
 export interface PracticeProvider {
   /** Sends requests for the practice domain here, and everything else to `fallback`. */
@@ -65,7 +65,7 @@ export async function startPracticeProvider(
     const now = Math.floor(Date.now() / 1000)
     const body = `${b64(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid }))}.${b64(
       JSON.stringify({
-        iss: issuer, aud: client.id, sub: `practice|${g.persona.id}`, iat: now, exp: now + 3600, auth_time: g.authTime, nonce: g.nonce,
+        iss: issuer, aud: client.id, sub: `practice|${g.persona.id}`, iat: now, exp: now + 3600, nonce: g.nonce, // no auth_time, like SSOJet
         email: g.persona.email, email_verified: true, name: g.persona.name, ...g.persona.claims, ...options.extraClaims,
       }),
     )}`
@@ -122,7 +122,7 @@ export async function startPracticeProvider(
         return void res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page(url, shown.length ? shown : personas))
       }
       const code = randomBytes(24).toString('base64url')
-      grants.set(code, { persona, nonce: q.get('nonce') ?? '', challenge: q.get('code_challenge') ?? '', redirectUri: client.redirectUri, authTime: Math.floor(Date.now() / 1000) })
+      grants.set(code, { persona, nonce: q.get('nonce') ?? '', challenge: q.get('code_challenge') ?? '', redirectUri: client.redirectUri })
       back.searchParams.set('code', code)
       return void res.writeHead(302, { location: back.toString() }).end()
     }

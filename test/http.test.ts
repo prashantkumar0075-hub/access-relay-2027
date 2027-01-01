@@ -71,8 +71,8 @@ class Browser {
     return res
   }
 
-  async signIn(persona: string, returnTo = '/'): Promise<Response> {
-    const start = await this.go(`/auth/login?returnTo=${encodeURIComponent(returnTo)}`)
+  async signIn(persona: string, returnTo = '/', again = false): Promise<Response> {
+    const start = await this.go(`/auth/login?returnTo=${encodeURIComponent(returnTo)}${again ? '&prompt=login' : ''}`)
     const authorize = new URL(start.headers.get('location')!)
     authorize.searchParams.set('persona', persona)
     const back = await this.go(authorize.toString())
@@ -120,6 +120,7 @@ test('two companies run a handover end to end through SSOJet sign-in', async () 
   const H = `/handovers/${sent.body.id}`
   assert.equal((await vikram.post(`${C}${H}/steps`, { action: 'approve', revision: 1, note: 'ok' })).body.error, 'role')
   assert.equal((await asha.post(`${A}${H}/steps`, { action: 'approve', revision: 1, note: 'ok' })).body.error, 'wrong_side')
+  await meera.signIn('meera', '/', true) // admin rights are high risk
   for (const [who, ws, action] of [[meera, C, 'approve'], [meera, C, 'grant'], [asha, A, 'return'], [meera, C, 'remove']] as const) {
     const { handover } = (await who.get(`${ws}${H}`)).body
     const done = await who.post(`${ws}${H}/steps`, { action, revision: handover.revision, note: 'CHG-1' })
@@ -133,18 +134,47 @@ test('two companies run a handover end to end through SSOJet sign-in', async () 
   assert.match(csv, /"Kavya Iyer","Brightlane","Kestrel Foods","Marketo Engage"/)
 })
 
-test('high-risk approval asks for a new sign-in when the last one is old', async () => {
+const risky = async (b: Browser) => {
+  const ws = `/workspaces/${(await b.post('/workspaces', { name: 'Kestrel Foods', sample: 'client' })).body.id}`
+  const look = async () => (await b.get(`${ws}/board`)).body.handovers.find((h: any) => h.risk === 'high')
+  const { id, revision } = await look()
+  return { look, approve: () => b.post(`${ws}/handovers/${id}/steps`, { action: 'approve', revision, note: 'Fine' }) }
+}
+
+test('high-risk approval needs a sign-in that was asked for afresh', async () => {
+  const b = await signedIn('rohan')
+  const { look, approve } = await risky(b)
+  assert.equal((await look()).needsStepUp, true)
+  assert.equal((await approve()).body.error, 'step_up')
+
+  const ask = new URL((await b.go('/auth/login?prompt=login')).headers.get('location')!)
+  assert.deepEqual([ask.searchParams.get('prompt'), ask.searchParams.get('max_age')], ['login', '0'])
+  assert.equal((await approve()).body.error, 'step_up', 'asking is not enough, the sign-in has to be finished')
+
+  assert.equal((await b.signIn('rohan', '/w/x', true)).headers.get('location'), '/w/x')
+  assert.equal((await look()).needsStepUp, false)
+  const proof = b.jar.get('relay_fresh')!
+  await b.signIn('rohan')
+  assert.equal((await approve()).body.error, 'step_up', 'the proof belongs to one sign-in, not to the browser')
+  await b.signIn('rohan', '/', true)
+  const right = b.jar.get('relay_fresh')!
+  for (const wrong of [proof, 'x'.repeat(right.length), '']) {
+    b.jar.set('relay_fresh', wrong)
+    assert.equal((await approve()).body.error, 'step_up')
+  }
+  b.jar.set('relay_fresh', right)
+  assert.equal((await approve()).body.handover.status, 'approved')
+})
+
+test('a token that does say when the sign-in happened is believed over our own proof', async () => {
   provider.options.extraClaims = { auth_time: Math.floor(Date.now() / 1000) - 3600 }
   const b = await signedIn('rohan')
-  const ws = `/workspaces/${(await b.post('/workspaces', { name: 'Kestrel Foods', sample: 'client' })).body.id}`
-  const risky = (await b.get(`${ws}/board`)).body.handovers.find((h: any) => h.risk === 'high')
-  assert.equal(risky.needsStepUp, true)
-  const approve = () => b.post(`${ws}/handovers/${risky.id}/steps`, { action: 'approve', revision: risky.revision, note: 'Fine' })
-  assert.equal((await approve()).body.error, 'step_up')
-  provider.options.extraClaims = {}
-  const again = await b.signIn('rohan', `/w/x`)
-  assert.equal(again.headers.get('location'), '/w/x')
-  assert.equal((await approve()).body.handover.status, 'approved')
+  const { look } = await risky(b)
+  await b.signIn('rohan', '/', true)
+  assert.equal((await look()).needsStepUp, true)
+  provider.options.extraClaims = { auth_time: Math.floor(Date.now() / 1000) }
+  await b.signIn('rohan')
+  assert.equal((await look()).needsStepUp, false)
 })
 
 test('someone blocked in SSOJet loses access as soon as their token runs out', async () => {
@@ -167,15 +197,6 @@ test('an SSOJet outage is not mistaken for being signed out', async () => {
   assert.deepEqual([during.status, during.body.error], [503, 'sign_in_unavailable'])
   provider.options.tokenOutage = false
   assert.equal((await b.get('/me')).status, 200)
-})
-
-test('a sign-in that does not say when it happened counts as old', async () => {
-  provider.options.extraClaims = { auth_time: undefined }
-  const b = await signedIn('meera')
-  const ws = `/workspaces/${(await b.post('/workspaces', { name: 'Kestrel Foods', sample: 'client' })).body.id}`
-  assert.equal((await b.get(`${ws}/board`)).body.handovers.find((h: any) => h.risk === 'high').needsStepUp, true)
-  const again = new URL((await b.go('/auth/login?prompt=login')).headers.get('location')!)
-  assert.deepEqual([again.searchParams.get('prompt'), again.searchParams.get('max_age')], ['login', '0'])
 })
 
 test('only someone who runs the organisation in SSOJet can link it', async () => {
