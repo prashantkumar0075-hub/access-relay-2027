@@ -6,6 +6,10 @@
   ],
   "rewrites": [
     {
+      "source": "/",
+      "destination": "/index.html"
+    },
+    {
       "source": "/w/:path*",
       "destination": "/index.html"
     },
