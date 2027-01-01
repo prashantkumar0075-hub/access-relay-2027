@@ -1,0 +1,30 @@
+import {strict as assert} from 'node:assert';
+import {spawn} from 'node:child_process';
+import {randomBytes} from 'node:crypto';
+import {createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {mkdtempSync,writeFileSync,rmSync,mkdirSync} from 'node:fs';
+import {join} from 'node:path';
+import {SSOJetClient} from '@ssojet/server-js';
+const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||'playwright');
+const bundled=process.env.CHROMIUM_MODULE?(await import(process.env.CHROMIUM_MODULE)).default:null;
+const browser=await chromium.launch({headless:true,...(bundled?{executablePath:await bundled.executablePath(),args:bundled.args.filter(a=>a!=="--disable-web-security")}:process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{})});
+const temp=mkdtempSync(join(tmpdir(),'relay-browser-')),port=await new Promise(ok=>{const n=createServer();n.listen(0,'127.0.0.1',()=>{let p=n.address().port;n.close(()=>ok(p))})}),origin='http://localhost:'+port,secret=randomBytes(32).toString('base64');
+const members={coord:{tenant:'a',role:'coordinator'},review:{tenant:'a',role:'reviewer'},closer:{tenant:'a',role:'closer'},other:{tenant:'b',role:'reviewer'}};
+let membersFile=join(temp,'members.json');writeFileSync(membersFile,JSON.stringify(members));
+const domain='example.invalid',clientId='qa-local',clientSecret='synthetic-local-only';
+const p=spawn(process.execPath,['server.mjs'],{stdio:['ignore','pipe','pipe'],env:{...process.env,SSOJET_DOMAIN:domain,SSOJET_CLIENT_ID:clientId,SSOJET_CLIENT_SECRET:clientSecret,SSOJET_SESSION_ENCRYPTION_KEY:secret,APP_BASE_URL:origin,ACCESS_RELAY_MEMBERS:membersFile,ACCESS_RELAY_LEDGER:join(temp,'ledger.json'),PORT:String(port),NODE_ENV:'test'}});
+const out=process.env.QA_OUTPUT||join(temp,'evidence');mkdirSync(out,{recursive:true});
+const errors=[];
+try{
+ await new Promise((ok,bad)=>{const t=setTimeout(()=>bad(Error('server timeout')),8000);p.once('exit',()=>bad(Error('server exited')));p.stdout.on('data',x=>{if(String(x).includes('Access Relay ready')){clearTimeout(t);ok()}})});
+ const sdk=new SSOJetClient({domain,clientId,clientSecret,appBaseUrl:origin,sessionSecrets:[secret]});
+ async function page(sub,width){let ctx=await browser.newContext({viewport:{width,height:width===390?844:900}});await ctx.route('**/*',rt=>rt.request().url().startsWith(origin)?rt.continue():rt.abort());if(sub){let value=await sdk.sealSession({user:{sub,iss:sdk.config.issuer},accessToken:'test-only',idToken:'test-only',expiresAt:Math.floor(Date.now()/1000)+600});await ctx.addCookies([{name:'__ssojet_session',value,url:origin}]);}let page=await ctx.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto(origin);await page.locator('#identity').waitFor();if(sub)await page.getByText('SSOJet-authenticated workspace',{exact:false}).waitFor();else await page.getByText('No authenticated data was loaded.',{exact:false}).waitFor();return page}
+ const anon=await page(null,390);assert.equal(await anon.locator('#work').isVisible(),false);assert.equal(await anon.locator('#signin').isVisible(),true);assert.equal(await anon.locator('#signout').isVisible(),false);
+ const c=await page('coord',1440);assert.equal(await c.locator('#signin').isVisible(),false);assert.equal(await c.locator('#signout').isVisible(),true);const form=c.locator('#request');await form.getByLabel('Entitlement').fill('Campaign report read-only');await form.getByLabel('Reason').fill('End of agency contract');await form.getByLabel('Risk').selectOption('high');
+ let date=new Date(Date.now()+86400000);let local=new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+ await form.getByLabel('Expiry').fill(local);const post=c.waitForResponse(res=>res.url().endsWith('/api/reviews')&&res.request().method()==='POST',{timeout:8000});await form.getByRole('button',{name:'Request independent review'}).click();const rsp=await post;assert.equal(rsp.status(),200,await rsp.text());await c.getByRole('heading',{name:'Salesforce CRM · Campaign report read-only'}).waitFor();await c.screenshot({path:join(out,'desktop-request.png'),fullPage:true});
+ const r=await page('review',390);let card=r.locator('.card');await card.getByLabel('Review rationale').fill('Independent check completed');await card.getByRole('button',{name:'Approve',exact:true}).click();await card.getByText('approved',{exact:true}).waitFor();await r.screenshot({path:join(out,'mobile-review.png'),fullPage:true});
+ const o=await page('closer',1440);await o.locator('.card').getByLabel('Verified ticket reference').fill('TICKET-2027');await o.locator('.card').getByRole('button',{name:'Close',exact:true}).click();await o.locator('.card').getByText('closed',{exact:true}).waitFor();await o.locator('summary').click();await o.getByText('Closer close',{exact:false}).waitFor();await o.screenshot({path:join(out,'desktop-closure.png'),fullPage:true});
+ const x=await page('other',390);await x.getByText('No reviews in this workspace.').waitFor();for(const pg of [anon,c,r,o,x])assert.equal(await pg.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await c.context().clearCookies();await form.getByLabel('Entitlement').fill('Expired session test');await form.getByLabel('Reason').fill('Synthetic negative test');await form.getByLabel('Expiry').fill(local);await form.getByRole('button',{name:'Request independent review'}).click();await c.getByText('No authenticated data was loaded.',{exact:false}).waitFor();assert.equal(await c.locator('#metrics .metric').count(),0);assert.equal(await c.locator('#list .card').count(),0);assert.equal(await c.locator('#signin').isVisible(),true);assert.equal(await c.locator('#signout').isVisible(),false);assert.deepEqual(errors,[]);console.log(JSON.stringify({workflow:'anonymous denied → authenticated request → independent review → closure evidence → role timeline → other tenant empty',desktop:1440,mobile:390,errors,evidence:out}))
+}finally{p.kill();await browser.close();rmSync(temp,{recursive:true,force:true})}
