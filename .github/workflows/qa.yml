@@ -1,0 +1,26 @@
+name: Access Relay QA
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Check public client syntax
+        run: node --check public/app.mjs && node --check server.mjs && node --check core.mjs
+      - name: Fail if private runtime material is tracked
+        run: |
+          if git ls-files | grep -E '(^|/)(private/|node_modules/|\.env($|\.))' | grep -vE '(^|/)\.env\.example$'; then
+            echo 'Private files must not be tracked'; exit 1;
+          fi
