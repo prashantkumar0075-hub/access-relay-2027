@@ -4,11 +4,12 @@
   "regions": [
     "sin1"
   ],
+  "functions": {
+    "src/server.ts": {
+      "includeFiles": "public/index.html"
+    }
+  },
   "rewrites": [
-    {
-      "source": "/",
-      "destination": "/index.html"
-    },
     {
       "source": "/w/:path*",
       "destination": "/index.html"
